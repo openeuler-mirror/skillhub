@@ -4,8 +4,9 @@
   ``save_discover_result_file``（remediation 结果文件同样复用后者）
 - skill 级统计：``collect_skill_stats``（分类分布 / 安全检测 / 索引创建）
 - 结果分类：``classify_discover_result``
-- ``<key>_note`` 说明：counters / skill_stats / remediation_run 各字段含义，
-  随结果 JSON 内嵌输出，便于离线解读
+- ``<key>_note`` 说明：counters / skill_stats 各字段含义随 discover 结果 JSON
+  内嵌输出；remediation_run 各字段含义随独立的 remediation-<ts>.json 输出，
+  便于离线解读
 
 从 ``skillcrawler/main.py`` 拆出：本模块只依赖 stdlib + sqlalchemy +
 src.core.config，src/jobs 内部（discover_scheduler / remediation）同层引用，
@@ -381,15 +382,14 @@ def build_discover_result_document(
     config_keys: list[str],
     counters: dict[str, int],
     repo_details: list[dict[str, Any]],
-    remediation_run: dict[str, Any] | None,
     skill_stats: dict[str, Any] | None,
 ) -> dict[str, Any]:
     """构建一轮 discover 的结果文档（CLI 与自动调度共用，口径完全一致）。
 
-    skill_stats 由调用方采集传入（查询失败传 None）；remediation_run 为
-    security / category / embedding 三个补齐任务的统计（详见
-    src/jobs/remediation.py）。counters / skill_stats / remediation_run
+    skill_stats 由调用方采集传入（查询失败传 None）；counters / skill_stats
     的每个字段均内嵌 <key>_note 说明。耗时与最慢仓库统计由 repo_details 推导。
+    补跑衍生字段缺口（remediation）已抽离为独立任务，结果单独落盘
+    remediation-<ts>.json，不并入本结果文档。
     """
     if skill_stats is not None:
         log_skill_stats(skill_stats)
@@ -410,9 +410,6 @@ def build_discover_result_document(
         "counters": _with_notes(counters, COUNTER_NOTES),
         "skill_stats": skill_stats_with_notes(skill_stats)
         if skill_stats is not None
-        else None,
-        "remediation_run": remediation_run_with_notes(remediation_run)
-        if remediation_run is not None
         else None,
         "total_seconds": round(run_elapsed, 3),
         "avg_seconds_per_repo": round(avg_elapsed, 3),

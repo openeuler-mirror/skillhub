@@ -38,8 +38,8 @@ LOG_PREFIX = "[Discover]"
 
 # security_audits 中「异步检测仍在进行」的判定条件等共享定义见
 # skillcrawler/main.py（collect_skill_stats）；结果 JSON 的 counters /
-# skill_stats / remediation_run 构建与 <key>_note 说明同样由该模块提供，
-# CLI 与自动调度共用同一实现，口径完全一致。
+# skill_stats 构建与 <key>_note 说明同样由该模块提供，CLI 与自动调度共用
+# 同一实现，口径完全一致。remediation 已抽离为独立任务（remediation_scheduler）。
 
 
 class DiscoverScheduler:
@@ -57,6 +57,9 @@ class DiscoverScheduler:
         self._tz = resolve_timezone(config.timezone)
         # 首轮扫描结束信号：供依赖 discover 首轮完成的后台任务（如 LLM 审核）等待。
         self.first_round_done = asyncio.Event()
+        # 每轮扫描结束信号：供每轮结束后触发的独立任务（remediation 补齐）等待。
+        # 消费方（RemediationScheduler）处理后 clear，下轮结束再次 set，天然防重入。
+        self.round_done = asyncio.Event()
 
     def _now(self) -> datetime:
         """当前时刻（带配置时区），触发点计算统一走这里。"""
@@ -107,6 +110,9 @@ class DiscoverScheduler:
                 # 首轮（无论成功/异常/被取消）一旦结束即释放等待者；
                 # Event.set 幂等，后续每轮重复设置无副作用。
                 self.first_round_done.set()
+                # 每轮结束同样置位 round_done，唤醒每轮后触发的独立任务
+                #（remediation 补齐，见 src/jobs/remediation_scheduler.py）。
+                self.round_done.set()
             if not self._running:
                 return
 
@@ -243,20 +249,6 @@ class DiscoverScheduler:
                 LOG_PREFIX, profile_count,
             )
 
-        # 补跑衍生字段缺口（security 风险分 / category 分类 / embedding 向量）：
-        # 本轮新入库或中断留下的缺口行在此补齐，使其立即可用；
-        # 各任务自持pg_advisory_lock 互斥（embedding 的锁另与全量重建脚本互斥），单任务
-        # 失败/跳过只记录在该任务的统计里。
-        # 失败不重试，漏掉的行由下一轮 discover 末尾的补齐自愈。
-        remediation_run: dict[str, Any] | None = None
-        try:
-            from src.jobs.remediation import run_remediations
-
-            remediation_run = await run_remediations()
-            logger.info("%s remediation after discover: %s", LOG_PREFIX, remediation_run)
-        except Exception:
-            logger.exception("%s remediation after discover failed", LOG_PREFIX)
-
         # skill 级统计：分类分布 / 安全检测结果 / 索引创建状态
         skill_stats: dict[str, Any] | None = None
         try:
@@ -291,7 +283,6 @@ class DiscoverScheduler:
                 config_keys=config_keys,
                 counters=counters,
                 repo_details=repo_details,
-                remediation_run=remediation_run,
                 skill_stats=skill_stats,
             ),
             result_dir=self._config.result_dir,

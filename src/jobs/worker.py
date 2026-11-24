@@ -33,6 +33,7 @@ from src.jobs.audit_llm_review import start_audit_llm_review_scheduler
 from src.jobs.discover_scheduler import start_discover_scheduler
 from src.jobs.license_check import start_license_check_scheduler
 from src.jobs.migration import run_migration
+from src.jobs.remediation_scheduler import start_remediation_scheduler
 from src.security.detector import start_skillspector_collector
 
 settings = get_settings()
@@ -91,8 +92,8 @@ def configure_worker_logging() -> None:
 async def _run_background_tasks():
     """按原 lifespan 的顺序与启用开关启动全部后台任务。
 
-    返回 (collector, discover_scheduler, license_scheduler, audit_scheduler)
-    引用，供 shutdown 阶段按逆序停止；未启动的返回 None。
+    返回 (collector, discover_scheduler, remediation_scheduler, license_scheduler,
+    audit_scheduler) 引用，供 shutdown 阶段按逆序停止；未启动的返回 None。
     """
     collector = None
     if settings.security.enable_audit:
@@ -108,6 +109,7 @@ async def _run_background_tasks():
         logger.info("security.enable_audit is false, skipping skillspector collector")
 
     discover_scheduler = None
+    remediation_scheduler = None
     audit_scheduler = None
     license_scheduler = None
 
@@ -132,6 +134,20 @@ async def _run_background_tasks():
             logger.exception("discover scheduler start failed")
     else:
         logger.info("discover_scheduler disabled, skipping discover")
+
+    # remediation 补齐：独立任务，在 discover 每轮结束后触发；不新增开关，
+    # 跟随 discover_scheduler.enabled（discover 未启动则无触发源）。
+    if discover_scheduler is not None:
+        logger.info("starting remediation scheduler")
+        try:
+            remediation_scheduler = await start_remediation_scheduler(discover_scheduler)
+            logger.info("remediation scheduler started")
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("remediation scheduler start failed")
+    else:
+        logger.info("discover scheduler not started, skipping remediation scheduler")
 
     # license 复核：依赖 discover 首轮完成（本地仓库已同步），启动后先全量复核
     # 一轮，之后每天定时复核；不删除任何 skill。
@@ -165,7 +181,7 @@ async def _run_background_tasks():
     else:
         logger.info("audit_llm_review disabled, skipping audit llm review scheduler")
 
-    return collector, discover_scheduler, license_scheduler, audit_scheduler
+    return collector, discover_scheduler, remediation_scheduler, license_scheduler, audit_scheduler
 
 
 async def _worker_main() -> None:
@@ -179,17 +195,20 @@ async def _worker_main() -> None:
             pass
 
     logger.info("skillhub worker starting up")
-    collector, discover_scheduler, license_scheduler, audit_scheduler = await _run_background_tasks()
+    collector, discover_scheduler, remediation_scheduler, license_scheduler, audit_scheduler = await _run_background_tasks()
     logger.info("skillhub worker background tasks started")
 
     try:
         await stop_event.wait()
     finally:
-        # 逆序停止：audit → license → discover → collector → 关闭进程级 httpx 客户端。
+        # 逆序停止：audit → license → remediation → discover → collector →
+        # 关闭进程级 httpx 客户端。
         if audit_scheduler is not None:
             await audit_scheduler.stop()
         if license_scheduler is not None:
             await license_scheduler.stop()
+        if remediation_scheduler is not None:
+            await remediation_scheduler.stop()
         if discover_scheduler is not None:
             await discover_scheduler.stop()
         if collector is not None:

@@ -15,13 +15,15 @@ LLM 超时、写库中断），且内容不变时 reconcile 不重扫、缺口�
 pg_advisory_lock（embedding 的锁另与全量重建脚本互斥），单任务锁被占用或
 异常只记入该任务统计，不影响其余任务。
 
-触发点：每轮 discover 末尾（skillcrawler CLI 与 DiscoverScheduler）。本轮新
-入库的缺口行立即补齐，不必等启动。
+触发点：discover 每轮结束后由 ``src/jobs/remediation_scheduler.py`` 的
+独立任务触发；CLI（skillcrawler）本次不跑 remediation，独立命令留待后续补充。
+本轮新入库的缺口行立即补齐，不必等启动。
 """
 
 from __future__ import annotations
 
 import logging
+from datetime import datetime
 from typing import Any
 
 from src.core.config import get_settings
@@ -106,4 +108,33 @@ async def run_remediations() -> dict[str, Any]:
             logger.exception("%s task failed: %s", LOG_PREFIX, name)
             results[name] = {"error": "remediation task failed"}
         logger.info("%s task finished: %s -> %s", LOG_PREFIX, name, results[name])
+    return results
+
+
+async def run_remediation_and_save(result_dir: str = "") -> dict[str, Any] | None:
+    """执行一轮补齐并把结果单独落盘 ``remediation-<ts>.json``。
+
+    与 discover 解耦：由 ``RemediationScheduler`` 在 discover 每轮结束后触发
+    （未来的 CLI 独立命令复用同一入口）。结果不复用 discover 结果文件，
+    单独以 ``remediation`` 前缀保存，字段口径与 discover 结果中的
+    ``remediation_run`` 完全一致（``<key>_note`` 说明内嵌）。
+    """
+    from src.skills.discover_result import (
+        remediation_run_with_notes,
+        save_discover_result_file,
+    )
+
+    started_at = datetime.now()
+    results = await run_remediations()
+    document = {
+        "started_at": started_at.isoformat(timespec="seconds"),
+        "finished_at": datetime.now().isoformat(timespec="seconds"),
+        "remediation_run": remediation_run_with_notes(results),
+    }
+    saved = save_discover_result_file(
+        document, result_dir=result_dir, file_prefix="remediation", log=False
+    )
+    logger.info(
+        "%s remediation result saved to %s", LOG_PREFIX, saved or "<write failed>"
+    )
     return results

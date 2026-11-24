@@ -78,8 +78,8 @@ flowchart TD
     F4 --> W
     F8 --> W
     W --> Y[下一仓库]
-    Y -->|全部仓库完成| Y2["补跑衍生字段缺口（remediation）<br/>security 风险分 → category 分类 → embedding 向量"]
-    Y2 --> Y3["输出结果表和 summary<br/>（counters 说明 + skill 统计 + 补跑结果，见 §10.1）"]
+    Y -->|全部仓库完成| Y2["输出结果表和 summary<br/>（counters 说明 + skill 统计，见 §10.1）"]
+    Y2 -.->|每轮结束后由 RemediationScheduler 触发| Y3["补跑衍生字段缺口（remediation）<br/>security 风险分 → category 分类 → embedding 向量<br/>结果单独落盘 remediation-<ts>.json"]
 ```
 
 ## 1.1 关键代码索引
@@ -185,7 +185,10 @@ owner 的三种贡献。配置格式以 openEuler-skills 仓库的真实 `skill.
 与 CLI 共用同一 `build_configured_discover_requests` /`discover_configured_skill_repository` 执行路径。  
 
 ### 2.1.3 discover扫描结束
-discover扫描结束后，补跑衍生字段缺口（`_run_remediations_safe()`），并写入`discover-<时间戳>.json` 结果文件。
+discover扫描结束后，采集 skill 级统计（`_collect_skill_stats_safe()`），并写入
+`discover-<时间戳>.json` 结果文件。补跑衍生字段缺口（remediation）不再内联在 CLI
+discover 流程，改由后台独立任务 `RemediationScheduler` 在 discover 每轮结束后触发，
+CLI 独立命令留待后续补充。
 
 ## 2.2 贡献方式一：`skill_repos` 整仓贡献
 
@@ -487,7 +490,7 @@ error  = commit unchanged
 （`_retry_unscored_security_audits`，结果 `security_retried`）；现已抽离到
 统一补齐框架 [`src/jobs/remediation.py`](../../src/jobs/remediation.py)：
 安全补审计改为**全局扫描**所有 `risk_score` 缺口行（不限于本轮扫到且 commit
-未变的仓库），在每轮 discover 末尾执行，覆盖面更大、
+未变的仓库），在 discover 每轮结束后由 `RemediationScheduler` 触发执行，覆盖面更大、
 且与 category / embedding 补齐同构。未评分记录的重试流程（还原 `SKILL.md`
 相对路径 → 重新提交 Jenkins → 更新 `extra_metadata.security_audit` →
 upsert `security_audits` → 保持 `risk_score=NULL` 等 collector 回填）不变，
@@ -1036,15 +1039,15 @@ skill仓库扫描结果：
 |---|---|
 | `counters` | 仓库级统计，各项含义见下表（与 §10 结果类型口径一致） |
 | `skill_stats` | skill 级统计（口径：`skills` 表 latest Skill，不含 Tag 版本） |
-| `remediation_run` | 本轮补齐三类衍生字段缺口的执行结果（`security` / `category` / `embedding`），见 §10.1.3 |
 | `repos` | 每仓明细：`url` / `outcome` / `skill_num` / `duration_seconds`，失败仓另含 `error` |
 
-除上表四个聚合对象外，顶层还含标量字段 `started_at` / `finished_at` / `total_repos` /
+除上表三个聚合对象外，顶层还含标量字段 `started_at` / `finished_at` / `total_repos` /
 `config_keys` / `total_seconds` / `avg_seconds_per_repo` / `slowest_repos`。
 
-`counters` / `skill_stats`（含 `security_audit`、`index_creation` 子对象）/
-`remediation_run`（各任务子对象）的每个字段均内嵌 `<key>_note` 文字说明
-（如 `created` → `created_note`），随文件输出便于离线解读：
+`counters` / `skill_stats`（含 `security_audit`、`index_creation` 子对象）的每个字段
+均内嵌 `<key>_note` 文字说明（如 `created` → `created_note`），随文件输出便于离线解读。
+remediation 各任务子对象的 `<key>_note` 同理，随独立的 `remediation-<ts>.json` 输出
+（§10.1.3）：
 
 ### 10.1.1 counters 各项含义
 
@@ -1068,11 +1071,13 @@ skill仓库扫描结果：
 | `security_audit.failed` | 安全检测失败：`risk_score` 为空且无异步检测进行中（触发失败或终态无报告） |
 | `security_audit.failed_skills` | 失败明细（`skill_id` / `name` / `source_url`），最多 50 条，超出由 `failed_skills_truncated` 标记 |
 
-### 10.1.3 补齐结果（remediation_run）
+### 10.1.3 补齐结果（remediation）
 
-`remediation_run` 是本轮补跑衍生字段缺口（§1 流程图 Y2 节点）的执行结果，
-含 `security` / `category` / `embedding` 三个任务各自的统计（实现见
-[`src/jobs/remediation.py`](../../src/jobs/remediation.py)）：
+remediation 已抽离为独立任务，结果不再并入 discover 结果文件，而是单独落盘为
+`remediation-<ts>.json`（顶层 `remediation_run` 字段含义与下表一致，另含
+`started_at` / `finished_at`）。`remediation_run` 是本轮补跑衍生字段缺口
+（§1 流程图 Y3 节点）的执行结果，含 `security` / `category` / `embedding`
+三个任务各自的统计（实现见 [`src/jobs/remediation.py`](../../src/jobs/remediation.py)）：
 
 | 任务 | 正常执行输出 | 跳过/异常输出 |
 |---|---|---|

@@ -98,6 +98,69 @@ class TestRunRemediations:
         assert results["embedding"] == {"filled": 1}
 
 
+class TestRunRemediationAndSave:
+    async def test_saves_remediation_result_file(self, tmp_path):
+        """补齐结果单独落盘 remediation-<ts>.json，各任务字段带 <key>_note。"""
+        import json as json_lib
+
+        result = {
+            "security": {"total": 2, "triggered": 2, "failed": 0, "skipped": None},
+            "category": {"total": 0, "filled": 0, "unclassified": 0, "failed": 0, "skipped": None},
+            "embedding": {
+                "total": 1,
+                "indexed": 1,
+                "failed_batches": 0,
+                "failed_rows": 0,
+                "skipped_empty": 0,
+                "stale_skipped": 0,
+            },
+        }
+        with patch.object(remediation, "run_remediations", AsyncMock(return_value=result)):
+            saved = await remediation.run_remediation_and_save(result_dir=str(tmp_path))
+
+        assert saved == result
+        files = list(tmp_path.rglob("remediation-*.json"))
+        assert len(files) == 1
+        document = json_lib.loads(files[0].read_text(encoding="utf-8"))
+
+        security = document["remediation_run"]["security"]
+        assert security["triggered"] == 2
+        assert security["triggered_note"] == "本轮成功重新触发 Jenkins 检测的行数"
+        assert document["remediation_run"]["category"]["filled_note"] == "本轮成功写入分类的行数"
+        assert document["remediation_run"]["embedding"]["indexed_note"] == "本轮成功写入 embedding 的行数"
+        assert "started_at" in document
+        assert "finished_at" in document
+
+
+class TestRemediationScheduler:
+    async def test_triggers_remediation_after_round_done(self):
+        """discover 每轮结束（round_done set）触发一次补齐，并 clear 信号防重入。"""
+        import asyncio
+
+        from src.jobs.remediation_scheduler import RemediationScheduler
+
+        round_done = asyncio.Event()
+        scheduler = RemediationScheduler(round_done)
+        run_remediation = AsyncMock(return_value={"security": {"total": 0}})
+
+        with patch(
+            "src.jobs.remediation_scheduler.run_remediation_and_save",
+            run_remediation,
+        ):
+            await scheduler.start()
+            round_done.set()
+            # 等后台任务消费信号并执行一轮（信号已 set，wait 立即返回）
+            for _ in range(10):
+                if run_remediation.await_count >= 1:
+                    break
+                await asyncio.sleep(0)
+            await scheduler.stop()
+
+        run_remediation.assert_awaited_once()
+        # 消费后 clear，避免同一信号重复触发
+        assert round_done.is_set() is False
+
+
 class TestSecurityBackfill:
     async def test_raises_lock_busy_and_does_not_unlock(self, monkeypatch):
         lock_session = lock_session_with(False)

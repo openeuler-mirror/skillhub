@@ -1,0 +1,86 @@
+"""remediation 补齐调度器：discover 每轮结束后触发一轮补齐。
+
+衍生字段缺口（security 风险分 / category 分类 / embedding 向量）由
+``src/jobs/remediation.py`` 统一补跑。本任务作为独立后台循环，监听
+``DiscoverScheduler.round_done`` 信号：每轮 discover 结束后（无论成功/失败/
+被取消）触发一次 ``run_remediation_and_save()``，结果单独落盘
+``remediation-<ts>.json``（不并入 discover 结果文件）。
+
+CLI（skillcrawler）本次不跑 remediation，独立命令留待后续复用
+``run_remediation_and_save()`` 补充。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from typing import Any
+
+from src.jobs.remediation import run_remediation_and_save
+
+logger = logging.getLogger(__name__)
+LOG_PREFIX = "[Remediation]"
+
+
+class RemediationScheduler:
+    """discover 每轮结束后触发一轮补齐的后台任务。
+
+    - ``round_done``：DiscoverScheduler 每轮结束都会 set 的信号；本任务消费后
+      clear，下轮结束再次 set。clear 在运行前完成，若运行期间再有一轮结束
+      （discover 每轮之间隔一天，实际不会发生），信号也不会被吞（处理完会回到
+      wait 继续等待）。
+    """
+
+    def __init__(self, round_done: asyncio.Event):
+        self._round_done = round_done
+        self._running = False
+        self._task: asyncio.Task[None] | None = None
+
+    async def start(self) -> None:
+        if self._running:
+            return
+        self._running = True
+        self._task = asyncio.create_task(self._loop())
+        logger.info("%s scheduler started", LOG_PREFIX)
+
+    async def stop(self) -> None:
+        self._running = False
+        if self._task is not None:
+            self._task.cancel()
+            try:
+                await self._task
+            except asyncio.CancelledError:
+                pass
+            self._task = None
+        logger.info("%s scheduler stopped", LOG_PREFIX)
+
+    async def _loop(self) -> None:
+        while self._running:
+            await self._round_done.wait()
+            if not self._running:
+                return
+            self._round_done.clear()
+            try:
+                await run_remediation_and_save()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                # 单轮失败不退出调度器：记录后等待下一轮 discover 结束
+                logger.exception("%s round failed", LOG_PREFIX)
+
+
+async def start_remediation_scheduler(
+    discover_scheduler: Any,
+) -> RemediationScheduler | None:
+    """创建并启动 remediation 补齐调度器；discover 未启用时返回 None。
+
+    不新增独立开关，跟随 ``discover_scheduler.enabled``：discover 关闭后
+    remediation 不再有触发源，单独运行也无意义。返回的调度器由 worker 持有，
+    关闭时调用 ``stop``。
+    """
+    if discover_scheduler is None:
+        logger.info("%s disabled (discover_scheduler not started)", LOG_PREFIX)
+        return None
+    scheduler = RemediationScheduler(discover_scheduler.round_done)
+    await scheduler.start()
+    return scheduler
