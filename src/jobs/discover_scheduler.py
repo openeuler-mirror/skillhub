@@ -36,10 +36,8 @@ from src.models.repository import ContributorRepository, SkillRepoRepository, Sk
 logger = logging.getLogger(__name__)
 LOG_PREFIX = "[Discover]"
 
-# security_audits 中「异步检测仍在进行」的判定条件等共享定义见
-# skillcrawler/main.py（collect_skill_stats）；结果 JSON 的 counters /
-# skill_stats 构建与 <key>_note 说明同样由该模块提供，CLI 与自动调度共用
-# 同一实现，口径完全一致。remediation 已抽离为独立任务（remediation_scheduler）。
+# security_audits 中「异步检测仍在进行」的判定条件等共享定义见skillcrawler/main.py（collect_skill_stats）；
+# 结果 JSON 的 counters / skill_stats 构建与 <key>_note 说明同样由该模块提供，CLI 与自动调度共用
 
 
 class DiscoverScheduler:

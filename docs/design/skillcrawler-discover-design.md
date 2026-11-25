@@ -79,7 +79,6 @@ flowchart TD
     F8 --> W
     W --> Y[下一仓库]
     Y -->|全部仓库完成| Y2["输出结果表和 summary<br/>（counters 说明 + skill 统计，见 §10.1）"]
-    Y2 -.->|每轮结束后由 RemediationScheduler 触发| Y3["补跑衍生字段缺口（remediation）<br/>security 风险分 → category 分类 → embedding 向量<br/>结果单独落盘 remediation-<ts>.json"]
 ```
 
 ## 1.1 关键代码索引
@@ -186,9 +185,7 @@ owner 的三种贡献。配置格式以 openEuler-skills 仓库的真实 `skill.
 
 ### 2.1.3 discover扫描结束
 discover扫描结束后，采集 skill 级统计（`_collect_skill_stats_safe()`），并写入
-`discover-<时间戳>.json` 结果文件。补跑衍生字段缺口（remediation）不再内联在 CLI
-discover 流程，改由后台独立任务 `RemediationScheduler` 在 discover 每轮结束后触发，
-CLI 独立命令留待后续补充。
+`discover-<时间戳>.json` 结果文件。
 
 ## 2.2 贡献方式一：`skill_repos` 整仓贡献
 
@@ -1045,9 +1042,7 @@ skill仓库扫描结果：
 `config_keys` / `total_seconds` / `avg_seconds_per_repo` / `slowest_repos`。
 
 `counters` / `skill_stats`（含 `security_audit`、`index_creation` 子对象）的每个字段
-均内嵌 `<key>_note` 文字说明（如 `created` → `created_note`），随文件输出便于离线解读。
-remediation 各任务子对象的 `<key>_note` 同理，随独立的 `remediation-<ts>.json` 输出
-（§10.1.3）：
+均内嵌 `<key>_note` 文字说明（如 `created` → `created_note`），随文件输出便于离线解读：
 
 ### 10.1.1 counters 各项含义
 
@@ -1071,25 +1066,6 @@ remediation 各任务子对象的 `<key>_note` 同理，随独立的 `remediatio
 | `security_audit.failed` | 安全检测失败：`risk_score` 为空且无异步检测进行中（触发失败或终态无报告） |
 | `security_audit.failed_skills` | 失败明细（`skill_id` / `name` / `source_url`），最多 50 条，超出由 `failed_skills_truncated` 标记 |
 
-### 10.1.3 补齐结果（remediation）
-
-remediation 已抽离为独立任务，结果不再并入 discover 结果文件，而是单独落盘为
-`remediation-<ts>.json`（顶层 `remediation_run` 字段含义与下表一致，另含
-`started_at` / `finished_at`）。`remediation_run` 是本轮补跑衍生字段缺口
-（§1 流程图 Y3 节点）的执行结果，含 `security` / `category` / `embedding`
-三个任务各自的统计（实现见 [`src/jobs/remediation.py`](../../src/jobs/remediation.py)）：
-
-| 任务 | 正常执行输出 | 跳过/异常输出 |
-|---|---|---|
-| `security` | `SecurityBackfillStats.as_dict()`：`total` / `triggered` / `failed` / `skipped` | 锁占用 → `{"skipped":"..."}`；检测关闭 / skillspector 不可用 → 完整 `as_dict()`（`skipped` 字段为原因） |
-| `category` | `BackfillStats.as_dict()`：`total` / `filled` / `unclassified` / `failed` / `skipped`（见 [`category_backfill.py`](../../src/ai/category_backfill.py)） | 锁占用 → `{"skipped":"..."}`；分类器不可用 → 完整 `as_dict()`（`skipped` 字段为原因） |
-| `embedding` | `ReindexStats.as_dict()`：`total` / `indexed` / `failed_batches` / `failed_rows` / `skipped_empty` / `stale_skipped`（见 [`src/ai/embedding_indexer.py`](../../src/ai/embedding_indexer.py)） | 锁占用 / 语义搜索未启用 → `{"skipped":"..."}` |
-
-只有「锁占用」（三个任务）与「embedding 语义搜索未启用」返回裸 `{"skipped":"..."}`；
-security/category 的能力不可用返回带 `skipped` 字段的完整统计对象。任务级兜底异常
-（三个任务通用）输出 `{"error":"remediation task failed"}`。单任务锁被占用或失败
-只记录在该任务的统计里，不影响其余任务执行。
-
 `skill_stats.index_creation` 是索引状态的存量口径（全库），四项为互斥三分法，
 `indexed + missing + not_required` 恒等于 `total`：
 
@@ -1097,7 +1073,7 @@ security/category 的能力不可用返回带 `skipped` 字段的完整统计对
 |---|---|
 | `total` | skills 表 Skill 总数 |
 | `indexed` | 已建 embedding 的 Skill 数（不论是否已审计） |
-| `missing` | 已审计但 embedding 缺失的 Skill 数（**索引创建失败**，等下轮 discover 补跑自愈） |
+| `missing` | 已审计但 embedding 缺失的 Skill 数（**索引创建失败**，等下轮 discover 结束后的补齐自愈） |
 | `not_required` | 未审计且未建索引（`risk_score` 与 `embedding` 均为空）的 Skill 数，暂不建索引属预期状态 |
 
 # 11. 删除与统计值重算

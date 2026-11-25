@@ -133,11 +133,9 @@ async def run_remediations() -> dict[str, Any]:
 
 async def run_remediation_and_save(result_dir: str = "") -> dict[str, Any] | None:
     """执行一轮补齐并把结果单独落盘 ``remediation-<ts>.json``。
-
-    与 discover 解耦：由 ``RemediationScheduler`` 在 discover 每轮结束后触发
-    （未来的 CLI 独立命令复用同一入口）。结果不复用 discover 结果文件，
-    单独以 ``remediation`` 前缀保存，字段口径与 discover 结果中的
-    ``remediation_run`` 完全一致（``<key>_note`` 说明内嵌）。
+    由 ``RemediationScheduler`` 在 discover 每轮结束后触发。
+    结果单独以 ``remediation`` 前缀落盘``remediation-<ts>.json``，
+    各任务字段带 ``<key>_note`` 说明内嵌。
     """
     from src.skills.discover_result import (
         remediation_run_with_notes,

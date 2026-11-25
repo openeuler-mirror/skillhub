@@ -5,8 +5,7 @@
 - skill 级统计：``collect_skill_stats``（分类分布 / 安全检测 / 索引创建）
 - 结果分类：``classify_discover_result``
 - ``<key>_note`` 说明：counters / skill_stats 各字段含义随 discover 结果 JSON
-  内嵌输出；remediation_run 各字段含义随独立的 remediation-<ts>.json 输出，
-  便于离线解读
+  内嵌输出，便于离线解读
 
 从 ``skillcrawler/main.py`` 拆出：本模块只依赖 stdlib + sqlalchemy +
 src.core.config，src/jobs 内部（discover_scheduler / remediation）同层引用，
@@ -37,7 +36,7 @@ COUNTER_NOTES: dict[str, str] = {
     "failed": "当前仓库处理失败（clone/fetch 或扫描异常），详见 repos[].error",
 }
 
-# skill_stats / remediation_run 各项含义，同样以 <key>_note 内嵌输出（与设计文档 §11 口径一致）
+# skill_stats 各项含义，同样以 <key>_note 内嵌输出（与设计文档 §11 口径一致）
 SKILL_STATS_NOTES: dict[str, str] = {
     "total_skills": "skills 表 Skill 总数（latest Skill，不含 Tag 版本）",
     "category_distribution": "分类分布 {category: count}，按数量降序；NULL / 空 / other / others 统一归入 others",

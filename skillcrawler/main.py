@@ -473,11 +473,7 @@ async def _run_discover(
     args: argparse.Namespace,
 ) -> int:
     """执行一轮 discover：扫描 → 采集统计 → 落结果 JSON。
-
-    CLI 不跑 remediation（补跑衍生字段缺口）：补跑已抽离为独立任务，由
-    RemediationScheduler 在 discover 每轮结束后触发，CLI 独立命令留待后续复用
-    ``run_remediation_and_save()`` 补充。结果文件结构与自动调度完全一致
-    （build_discover_result_document 共用）。
+    结果文档与自动调度共用 ``build_discover_result_document``，结构完全一致。
     """
     if args.url:
         exit_code, run_data = await _run_discover_single_skill_yaml(manager, args)
