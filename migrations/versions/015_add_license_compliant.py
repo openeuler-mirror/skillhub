@@ -57,7 +57,7 @@ def upgrade() -> None:
         )
         op.execute(
             f"ALTER TABLE {table} "
-            "ADD CONSTRAINT ck_{table}_license_compliant "
+            f"ADD CONSTRAINT ck_{table}_license_compliant "
             "CHECK (license_compliant IN (0, 1))"
         )
 
