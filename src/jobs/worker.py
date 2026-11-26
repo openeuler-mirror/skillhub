@@ -92,14 +92,14 @@ def configure_worker_logging() -> None:
 async def _run_background_tasks():
     """按原 lifespan 的顺序与启用开关启动全部后台任务。
 
-    返回 (collector, discover_scheduler, remediation_scheduler, audit_scheduler) 引用，
+    返回 (skillspector_collector, discover_scheduler, remediation_scheduler, audit_scheduler) 引用，
     供 shutdown 阶段按逆序停止；未启动的返回 None。
     """
-    collector = None
+    skillspector_collector = None
     if settings.security.enable_audit:
         logger.info("starting skillspector collector")
         try:
-            collector = await start_skillspector_collector()
+            skillspector_collector = await start_skillspector_collector()
             logger.info("skillspector collector started")
         except asyncio.CancelledError:
             raise
@@ -164,7 +164,7 @@ async def _run_background_tasks():
     else:
         logger.info("audit_llm_review disabled, skipping audit llm review scheduler")
 
-    return collector, discover_scheduler, remediation_scheduler, audit_scheduler
+    return skillspector_collector, discover_scheduler, remediation_scheduler, audit_scheduler
 
 
 async def _worker_main() -> None:
@@ -178,13 +178,13 @@ async def _worker_main() -> None:
             pass
 
     logger.info("skillhub worker starting up")
-    collector, discover_scheduler, remediation_scheduler, audit_scheduler = await _run_background_tasks()
+    skillspector_collector, discover_scheduler, remediation_scheduler, audit_scheduler = await _run_background_tasks()
     logger.info("skillhub worker background tasks started")
 
     try:
         await stop_event.wait()
     finally:
-        # 逆序停止：audit → remediation → discover → collector →
+        # 逆序停止：audit → remediation → discover → skillspector_collector →
         # 关闭进程级 httpx 客户端。
         if audit_scheduler is not None:
             await audit_scheduler.stop()
@@ -192,8 +192,8 @@ async def _worker_main() -> None:
             await remediation_scheduler.stop()
         if discover_scheduler is not None:
             await discover_scheduler.stop()
-        if collector is not None:
-            await collector.stop()
+        if skillspector_collector is not None:
+            await skillspector_collector.stop()
         await close_embedding_service()
         await close_translation_service()
         logger.info("skillhub worker shutting down")
