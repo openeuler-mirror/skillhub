@@ -336,13 +336,13 @@ flowchart TD
 
 ## 六、API 行为
 
-### 6.1 不做可见性过滤
+### 6.1 可见性过滤
 
-当前版本中 `license_compliant` **不参与**任何数据可见性判断：
+当前版本中 `license_compliant` 参与技能完备性（可见性）判定，`license` 仍仅作元数据记录：
 
 | 入口 | 行为 |
 |------|------|
-| Skill 列表 / 搜索 / 统计 | 只按原有可见口径（如 `risk_score` 非空）过滤，不看 license 字段 |
+| Skill 列表 / 搜索 / 统计 | 按 `is_complete` 过滤；`license_compliant=0`（判为不合规）视为不完备，与 `risk_score`/`category` 缺失同等排除 |
 | Skill 详情 | 只要记录存在即返回，不因 `license_compliant=0` 返回 404 |
 | 审计信息 / 审计报告 | 同上，不做 license 拦截 |
 | 版本列表 | 返回全部版本行，不按版本行结论过滤 |

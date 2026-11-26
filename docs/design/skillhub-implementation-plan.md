@@ -240,8 +240,9 @@ erDiagram
 
 `skills` 与 `skill_versions` 都包含 `license`（归一化 SPDX 表达式，可空）与
 `license_compliant`（`1` 合规 / `0` 不合规 / `NULL` 未检查）两个字段，由
-discover 扫描内的 license 预检维护。两字段目前仅作元数据记录，不参与列表/
-搜索/下载等可见性过滤；全量复核与可见性限制策略后续统一规划。
+discover 扫描内的 license 预检维护。其中 `license_compliant` 参与完备性判定
+（`0` 判为不合规视为不完备，从列表/搜索/统计口径排除；`1`/`NULL` 不拦截），
+`license` 仍仅作元数据记录；全量复核策略后续统一规划。
 
 ---
 
@@ -601,7 +602,8 @@ license 相关说明：
 - discover 扫描新入库/内容变化的 skill 时会同步执行一次 license 预检，写入
   `skills` / `skill_versions` 的 `license`（SPDX 表达式）与
   `license_compliant`（1/0/NULL）字段；
-- 两个字段目前仅作元数据记录，不参与列表/搜索/下载/详情等可见性过滤；
+- `license_compliant` 参与完备性判定（`0` 判为不合规视为不完备，从列表/搜索/统计
+  口径排除；`1`/`NULL` 不拦截），`license` 仅作元数据记录；
 - license 全量复核与可见性限制策略后续由其他开发者统一规划实现。
 
 #### 4.3.7 一键部署

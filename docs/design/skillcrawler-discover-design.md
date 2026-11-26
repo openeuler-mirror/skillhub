@@ -145,7 +145,8 @@ start_scan(..., skill_paths, skill_path_filter)          # skill_paths 已在上
 
 license 预检使用本轮 discover 复用的 `LicenseChecker`，结果只写入
 `license` / `license_compliant` 两个字段；**不满足 license 要求不会跳过或删除
-skill**，两个字段当前仅作元数据记录，不参与可见性过滤。详见 §6.4。
+skill**，但 `license_compliant` 判为 `0`（不合规）会使 is_complete=false，从列表/
+搜索/统计口径排除；`license` 仅作元数据记录。详见 §6.4。
 
 # 2. openEuler-skills仓库
 ## 2.1 触发入口
@@ -494,7 +495,7 @@ error  = commit unchanged
 
 历史版本曾在此分支内联为 `risk_score IS NULL` 的记录重提 Jenkins 检测
 （`_retry_unscored_security_audits`，结果 `security_retried`）；现已抽离到
-统一补齐框架 [`src/jobs/remediation.py`](../../src/jobs/remediation.py)：
+统一补齐框架 [`src/jobs/remediation/__init__.py`](../../src/jobs/remediation/__init__.py)：
 安全补审计改为**全局扫描**所有 `risk_score` 缺口行（不限于本轮扫到且 commit
 未变的仓库），在 discover 每轮结束后由 `RemediationScheduler` 触发执行，覆盖面更大、
 且与 category / embedding 补齐同构。未评分记录的重试流程（还原 `SKILL.md`
@@ -589,8 +590,8 @@ flowchart TD
 ```
 
 license 不再是 discover 的跳过条件：构建 latest / 声明版本 / Tag 版本时都会做一次
-license 预检，结果写入 record 的 `license` 与 `license_compliant`。两字段当前仅作
-元数据记录，不参与可见性过滤。判定细节见 §6.4。
+license 预检，结果写入 record 的 `license` 与 `license_compliant`。`license_compliant`
+参与完备性判定（`0` 判为不合规视为不完备），`license` 仅作元数据记录。判定细节见 §6.4。
 
 ## 6.1 latest Skill
 
@@ -782,7 +783,8 @@ source_author`）的兜底；②③ 是仓库层 `author` 的两级兜底，由
 
 discover 在构建每个 record 时同步完成一次 license 预检，使新入库/内容变化的
 skill 立即拥有 `license` 与 `license_compliant`。预检**只标记，不删除、不跳过**
-任何 skill；两个字段目前仅作元数据记录，不参与可见性过滤。
+任何 skill；`license_compliant` 判为 `0` 时使 is_complete=false（从可见口径排除），
+`license` 仅作元数据记录。
 
 ### 6.4.1 字段语义
 
@@ -1063,7 +1065,7 @@ branch 和 local_path 在扫描前以 `commit=False` 更新（只 flush 不提�
 Skills、SkillVersions、本轮新 SecurityAudit，以及 Repo 的最终 HEAD、数量和 done
 状态要么一起成功，要么一起回滚。开始前写入的 `discovering` 状态和失败后的
 `failed` 状态仍各自单独提交，以便外部观察任务状态；统一补齐
-（[`src/jobs/remediation.py`](../../src/jobs/remediation.py)）是扫描
+（[`src/jobs/remediation/__init__.py`](../../src/jobs/remediation/__init__.py)）是扫描
 结束后的独立短事务批次，不进入本事务。
 
 写入 `security_audits` 有两种情况：① 运行时 `_security_audit_triggered=true` 且获得

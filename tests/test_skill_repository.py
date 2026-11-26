@@ -246,12 +246,15 @@ class TestSkillRepositoryUnit:
         assert compiled.params["license"] == "MIT"
         assert compiled.params["license_compliant"] == 1
 
-    def test_is_skill_complete_ignores_license_compliant(self):
-        """license / license_compliant 仅作元数据，不参与完备性（可见性）判定。"""
+    def test_is_skill_complete_hides_non_compliant_license(self):
+        """license_compliant==0（已判不合规）视为不完备；1/NULL 不额外拦截。"""
         from src.skills.skill_readiness import is_skill_complete
 
         assert is_skill_complete(
             {"risk_score": 10, "category": "Development", "license_compliant": 0}
+        ) is False
+        assert is_skill_complete(
+            {"risk_score": 10, "category": "Development", "license_compliant": 1}
         ) is True
         assert is_skill_complete(
             {"risk_score": 10, "category": "Development", "license_compliant": None}
@@ -1698,7 +1701,7 @@ repositories:
         stats = security_backfill.SecurityBackfillStats(total=1)
 
         with patch(
-            "src.ai.security_backfill.trigger_existing_skill_audit",
+            "src.jobs.remediation.security.trigger_existing_skill_audit",
             AsyncMock(
                 return_value=SimpleNamespace(
                     details={
@@ -1741,7 +1744,7 @@ repositories:
         stats = security_backfill.SecurityBackfillStats(total=1)
 
         with patch(
-            "src.ai.security_backfill.trigger_existing_skill_audit",
+            "src.jobs.remediation.security.trigger_existing_skill_audit",
             AsyncMock(
                 return_value=SimpleNamespace(
                     details={

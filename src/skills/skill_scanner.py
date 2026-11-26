@@ -620,10 +620,10 @@ class SkillScanner:
             'updated_at': datetime.now(timezone.utc),
         }
         if return_skill_model:
-            # 字段完备才对外可见（见 skill_readiness.is_skill_complete）：此处
-            # 按 risk_score + category 判定；license / license_compliant 仅作为
-            # 元数据记录，不参与可见性。扫描中即在 catalog，故同时复位下架
-            # 标志（恢复可见）。
+            # 字段完备才对外可见（见 skill_readiness.is_skill_complete）：新扫描
+            # 对象 license 尚未检查（None 不拦截），此处按 risk_score + category
+            # 判定；license_compliant 由 license 任务独立维护。扫描中即在
+            # catalog，故同时复位下架标志（恢复可见）。
             common['is_complete'] = is_skill_complete(
                 {'risk_score': security.risk_score, 'category': category}
             )
