@@ -34,7 +34,7 @@ from src.skills.discover_requests import (
     _normalize_platform,
     build_configured_discover_requests,
 )
-from src.ai import security_backfill
+from src.jobs.remediation import security as security_backfill
 from src.ai.category_classifier import (
     CATEGORY_RETRY_ATTEMPTS,
     CategoryClassificationError,

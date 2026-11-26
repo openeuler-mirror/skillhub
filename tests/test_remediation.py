@@ -1,13 +1,14 @@
-"""统一补齐编排（src/jobs/remediation.py）与安全补跑
-（src/ai/security_backfill.py）的测试。"""
+"""统一补齐编排（src/jobs/remediation/__init__.py）与安全补跑
+（src/jobs/remediation/security.py）的测试。"""
 
+import re
 import uuid
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from src.ai import security_backfill
-from src.ai.security_backfill import (
+from src.jobs.remediation import security as security_backfill
+from src.jobs.remediation.security import (
     LockBusyError,
     SecurityBackfillStats,
     _UnscoredRow,
@@ -53,7 +54,7 @@ def row(table: str = "skills") -> _UnscoredRow:
 
 class TestRunRemediations:
     async def test_runs_all_tasks_in_order(self):
-        """security → category → embedding 固定顺序执行并收集各任务统计。"""
+        """orphan_cleanup → security → category → embedding → license 固定顺序执行。"""
         order: list[str] = []
 
         def make_runner(name, stats):
@@ -64,18 +65,22 @@ class TestRunRemediations:
             return runner
 
         with (
+            patch.object(remediation, "_run_orphan_cleanup", make_runner("orphan_cleanup", {"orphan_skills_deleted": 0})),
             patch.object(remediation, "_run_security", make_runner("security", {"a": 1})),
             patch.object(remediation, "_run_category", make_runner("category", {"b": 2})),
             patch.object(remediation, "_run_embedding", make_runner("embedding", {"c": 3})),
+            patch.object(remediation, "_run_license", make_runner("license", {"d": 4})),
         ):
             results = await run_remediations()
 
-        assert order == ["security", "category", "embedding"]
-        assert results == {
-            "security": {"a": 1},
-            "category": {"b": 2},
-            "embedding": {"c": 3},
-        }
+        assert order == ["orphan_cleanup", "security", "category", "embedding", "license"]
+        assert results["orphan_cleanup"]["orphan_skills_deleted"] == 0
+        assert results["security"]["a"] == 1
+        assert results["category"]["b"] == 2
+        assert results["embedding"]["c"] == 3
+        assert results["license"]["d"] == 4
+        for name in order:
+            assert re.fullmatch(r"\d{2}:\d{2}:\d{2}", results[name]["duration"]), name
 
     async def test_task_failure_is_isolated(self):
         """单任务异常记入该任务统计，不影响后续任务执行。"""
@@ -87,15 +92,21 @@ class TestRunRemediations:
             return {"filled": 1}
 
         with (
+            patch.object(remediation, "_run_orphan_cleanup", ok),
             patch.object(remediation, "_run_security", broken),
             patch.object(remediation, "_run_category", ok),
             patch.object(remediation, "_run_embedding", ok),
+            patch.object(remediation, "_run_license", ok),
         ):
             results = await run_remediations()
 
-        assert results["security"] == {"error": "remediation task failed"}
-        assert results["category"] == {"filled": 1}
-        assert results["embedding"] == {"filled": 1}
+        assert results["security"]["error"] == "remediation task failed"
+        assert results["orphan_cleanup"]["filled"] == 1
+        assert results["category"]["filled"] == 1
+        assert results["embedding"]["filled"] == 1
+        assert results["license"]["filled"] == 1
+        for name in ["orphan_cleanup", "security", "category", "embedding", "license"]:
+            assert re.fullmatch(r"\d{2}:\d{2}:\d{2}", results[name]["duration"]), name
 
 
 class TestRunRemediationAndSave:
@@ -104,7 +115,7 @@ class TestRunRemediationAndSave:
         import json as json_lib
 
         result = {
-            "security": {"total": 2, "triggered": 2, "failed": 0, "skipped": None},
+            "security": {"total": 2, "triggered": 2, "failed": 0, "skipped": None, "duration": "00:00:05"},
             "category": {"total": 0, "filled": 0, "unclassified": 0, "failed": 0, "skipped": None},
             "embedding": {
                 "total": 1,
@@ -126,6 +137,8 @@ class TestRunRemediationAndSave:
         security = document["remediation_run"]["security"]
         assert security["triggered"] == 2
         assert security["triggered_note"] == "本轮成功重新触发 Jenkins 检测的行数"
+        assert security["duration"] == "00:00:05"
+        assert security["duration_note"] == "本任务耗时"
         assert document["remediation_run"]["category"]["filled_note"] == "本轮成功写入分类的行数"
         assert document["remediation_run"]["embedding"]["indexed_note"] == "本轮成功写入 embedding 的行数"
         assert "started_at" in document

@@ -78,12 +78,23 @@ EMBEDDING_RUN_NOTES: dict[str, str] = {
     "stale_skipped": "编码期间内容发生变化或记录消失的行数",
     "skipped": "本轮跳过补建的原因",
 }
-# remediation_run 三个补齐任务各自的 <key>_note 口径
+LICENSE_BACKFILL_NOTES: dict[str, str] = {
+    "total": "本轮扫描到的 license 缺口行数（license_compliant 为空）",
+    "checked": "本轮成功写入三态的行数",
+    "compliant": "判定为合规（license_compliant=1）的行数",
+    "non_compliant": "判定为不合规（license_compliant=0）的行数",
+    "failed": "判定异常或 error（本轮未写库）的行数",
+    "skipped": "本轮跳过补 license 的原因",
+}
+# remediation_run 各补齐任务各自的 <key>_note 口径
 REMEDIATION_TASK_NOTES: dict[str, dict[str, str]] = {
     "security": SECURITY_BACKFILL_NOTES,
     "category": CATEGORY_BACKFILL_NOTES,
     "embedding": EMBEDDING_RUN_NOTES,
+    "license": LICENSE_BACKFILL_NOTES,
 }
+# 各补齐任务共有字段（duration）的说明
+REMEDIATION_DURATION_NOTE = "本任务耗时"
 
 
 def _with_notes(data: dict[str, Any], notes: dict[str, str]) -> dict[str, Any]:
@@ -104,9 +115,10 @@ def remediation_run_with_notes(
     merged: dict[str, Any] = {}
     for task_name, task_stats in remediation_run.items():
         if isinstance(task_stats, dict):
-            merged[task_name] = _with_notes(
-                task_stats, REMEDIATION_TASK_NOTES.get(task_name, {})
-            )
+            noted = _with_notes(task_stats, REMEDIATION_TASK_NOTES.get(task_name, {}))
+            if "duration" in task_stats:
+                noted["duration_note"] = REMEDIATION_DURATION_NOTE
+            merged[task_name] = noted
         else:
             merged[task_name] = task_stats
     return merged
@@ -345,7 +357,7 @@ def save_discover_result_file(
     """把一轮结果写入 JSON 文件；失败仅记录 warning，不影响主流程。
 
     file_prefix 决定文件名前缀（``<prefix>-<时间戳>.json``）；补齐循环
-    （src/jobs/remediation.py）以 ``remediation`` 前缀复用本函数并以
+    （src/jobs/remediation/__init__.py）以 ``remediation`` 前缀复用本函数并以
     ``log=False`` 关掉这里的成功日志，改用自身的 ``[Remediation]`` 前缀打印，
     避免同一结果文件重复打印成功日志。
     """
@@ -368,7 +380,7 @@ def save_discover_result_file(
         return path
     except Exception:
         # 前缀随 file_prefix 变化：discover 调用打 "discover"，补齐调用打
-        # "remediation"（见 src/jobs/remediation.py）
+        # "remediation"（见 src/jobs/remediation/__init__.py）
         logger.warning("Failed to save %s result file", file_prefix, exc_info=True)
         return None
 

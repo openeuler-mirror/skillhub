@@ -1,7 +1,7 @@
 """remediation 补齐调度器：discover 每轮结束后触发一轮补齐。
 
 衍生字段缺口（security 风险分 / category 分类 / embedding 向量）由
-``src/jobs/remediation.py`` 统一补跑。本任务作为独立后台循环，监听
+``src/jobs/remediation/__init__.py`` 统一补跑。本任务作为独立后台循环，监听
 ``DiscoverScheduler.round_done`` 信号：每轮 discover 结束后（无论成功/失败/
 被取消）触发一次 ``run_remediation_and_save()``，结果单独落盘
 ``remediation-<ts>.json``（不并入 discover 结果文件）。

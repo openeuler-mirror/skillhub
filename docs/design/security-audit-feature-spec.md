@@ -54,7 +54,7 @@ skill_manager.py : discover_skill_repository()
         └── 每条记录组装时调用 _resolve_security_result() 决定是否触发审计
               （见下方三层复用）
 
-  未评分记录补审计（src/ai/security_backfill.py，原 _retry_unscored_security_audits）
+  未评分记录补审计（src/jobs/remediation/security.py，原 _retry_unscored_security_audits）
     │  每轮 discover 末尾与 API 侧低频补齐循环执行，全局扫描
     │  risk_score 为 NULL 且无在途异步审计的 skills/skill_versions 行
     ├── 逐条重新触发 Skillspector（自愈上次失败的审计）
@@ -365,10 +365,10 @@ src/utils/git_operations.py       ← git 基础设施（爬虫与补齐共用�
 src/security/audit_trigger.py     ← 审计触发（扫描与补齐共用）
   └── trigger_existing_skill_audit()      ← 物化 blob + 触发 Jenkins（git_ops: GitOperations）
 
-src/ai/security_backfill.py       ← 未评分审计重提（补齐实现）
+src/jobs/remediation/security.py       ← 未评分审计重提（补齐实现）
   └── backfill_missing_security_audits()  ← 全局扫描 risk_score=NULL 行重提 Jenkins
 
-src/jobs/remediation.py       ← 补齐编排
+src/jobs/remediation/__init__.py       ← 补齐编排
   └── run_remediations()                  ← security/category/embedding 任务编排
 
 src/security/detector.py          ← 唯一核心（扫描逻辑 + Collector 工厂函数）
@@ -1015,7 +1015,7 @@ SC4 模块实时查询 [OSV.dev](https://osv.dev) 检查依赖包已知 CVE：
 | 5 | **异步优先** | 批量场景用 `async_mode`，后台 `SkillspectorCollector` 每 30s 轮询回写 |
 | 6 | **评分体系统一** | 全部使用 NVIDIA SkillSpector 原生风险分（0–100，高分=危险），包括直接扫描和降级回退 |
 | 7 | **内容寻址复用** | 以目录级 tree hash 为 key：跨轮次（DB 记录）和同轮扫描内（security_cache）复用审计结果，内容未变的版本不重复提交 Jenkins |
-| 8 | **失败自愈** | 未拿到评分（risk_score=NULL）的记录由统一补齐（`src/jobs/remediation.py`）全局扫描重提审计：每轮 discover 末尾与 API 侧低频补齐循环（启动即补、每小时一轮）各补一轮，不再受限于"仓库 commit 未变"分支；失败的审计结果不进缓存，避免失败被继承；缓存复用产生的多行 pending 按各自 audit.id 独立回填（见 3.1/3.2） |
+| 8 | **失败自愈** | 未拿到评分（risk_score=NULL）的记录由统一补齐（`src/jobs/remediation/__init__.py`）全局扫描重提审计：每轮 discover 末尾与 API 侧低频补齐循环（启动即补、每小时一轮）各补一轮，不再受限于"仓库 commit 未变"分支；失败的审计结果不进缓存，避免失败被继承；缓存复用产生的多行 pending 按各自 audit.id 独立回填（见 3.1/3.2） |
 | 9 | **容器只读解耦** | 爬虫宿主机负责 blob 物化（partial clone 懒拉取），skillspector 容器只读挂载缓存、无网络依赖，两侧职责隔离 |
 | 10 | **未评分不曝光** | 字段未完备（`is_complete` 为 false，如 `risk_score` 或 `category` 缺失、或 `license_compliant` 判为不合规 0）或已下架（`is_soft_deleted` 为 true）的技能在搜索/列表查询中全局排除，用户不会看到未审计内容 |
 

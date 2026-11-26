@@ -6,8 +6,8 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from scripts import reindex_embeddings
-from src.ai import embedding_indexer
-from src.ai.embedding_indexer import (
+from src.jobs.remediation import embedding_indexer
+from src.jobs.remediation.embedding_indexer import (
     EmbeddingTarget,
     ReindexStats,
     SkillNotFoundError,

@@ -22,7 +22,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from src.ai.embedding_indexer import (  # noqa: E402
+from src.jobs.remediation.embedding_indexer import (  # noqa: E402
     BATCH_SIZE,
     LockBusyError,
     ReindexStats,
