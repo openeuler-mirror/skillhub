@@ -3,10 +3,11 @@
 把原先挂在 API lifespan 里的后台引导链整体迁到本进程（单副本 Deployment），
 让 API 变成无状态、可多副本的纯 Web 服务：
 
-- 一次性迁移 (run_migration)
-- discover 定时调度器（含首轮扫描，audit 会等待其首轮完成）
-- LLM 审核调度器（等待 discover 首轮完成后启动）
 - Skillspector 采集器（security.enable_audit 时）
+- 一次性迁移 (run_migration)
+- discover 定时调度器（含首轮扫描与扫描内的 license 预检）
+- remediation 补齐调度器（discover 每轮结束后触发，跟随 discover 开关）
+- LLM 审核调度器（等待 discover 首轮完成后启动）
 
 启用开关与异常处理与原本挂在 API lifespan 时保持一致：单任务异常只记录日志
 不中断后续步骤，CancelledError 直接向上抛出以便干净停机。
@@ -31,7 +32,6 @@ from src.core.config import get_settings
 from src.core.logging import log_localtime
 from src.jobs.audit_llm_review import start_audit_llm_review_scheduler
 from src.jobs.discover_scheduler import start_discover_scheduler
-from src.jobs.license_check import start_license_check_scheduler
 from src.jobs.migration import run_migration
 from src.jobs.remediation_scheduler import start_remediation_scheduler
 from src.security.detector import start_skillspector_collector
@@ -92,8 +92,8 @@ def configure_worker_logging() -> None:
 async def _run_background_tasks():
     """按原 lifespan 的顺序与启用开关启动全部后台任务。
 
-    返回 (collector, discover_scheduler, remediation_scheduler, license_scheduler,
-    audit_scheduler) 引用，供 shutdown 阶段按逆序停止；未启动的返回 None。
+    返回 (collector, discover_scheduler, remediation_scheduler, audit_scheduler) 引用，
+    供 shutdown 阶段按逆序停止；未启动的返回 None。
     """
     collector = None
     if settings.security.enable_audit:
@@ -111,7 +111,6 @@ async def _run_background_tasks():
     discover_scheduler = None
     remediation_scheduler = None
     audit_scheduler = None
-    license_scheduler = None
 
     # 一次性幂等迁移先于 discover 扫描执行；失败仅记录，不阻断后续步骤。
     logger.info("running startup migration")
@@ -149,29 +148,13 @@ async def _run_background_tasks():
     else:
         logger.info("discover scheduler not started, skipping remediation scheduler")
 
-    # license 复核：依赖 discover 首轮完成（本地仓库已同步），启动后先全量复核
-    # 一轮，之后每天定时复核；不删除任何 skill。
-    if settings.license_check.enabled:
-        logger.info("starting license check scheduler (waiting for discover first round)")
-        try:
-            if discover_scheduler is not None:
-                await discover_scheduler.first_round_done.wait()
-            license_scheduler = await start_license_check_scheduler()
-            logger.info("license check scheduler started")
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            logger.exception("license check scheduler start failed")
-    else:
-        logger.info("license_check disabled, skipping license check scheduler")
-
     # LLM 审核调度器：依赖 migration 与 discover 首轮扫描完成后启动，
     # 避免审核与首轮扫描并发争抢资源。
     if settings.audit_llm_review.enabled:
-        logger.info("starting audit llm review scheduler (waiting for discover first round)")
+        if discover_scheduler is not None:
+            logger.info("starting audit llm review scheduler after discover first round")
+            await discover_scheduler.first_round_done.wait()
         try:
-            if discover_scheduler is not None:
-                await discover_scheduler.first_round_done.wait()
             audit_scheduler = await start_audit_llm_review_scheduler()
             logger.info("audit llm review scheduler started")
         except asyncio.CancelledError:
@@ -181,7 +164,7 @@ async def _run_background_tasks():
     else:
         logger.info("audit_llm_review disabled, skipping audit llm review scheduler")
 
-    return collector, discover_scheduler, remediation_scheduler, license_scheduler, audit_scheduler
+    return collector, discover_scheduler, remediation_scheduler, audit_scheduler
 
 
 async def _worker_main() -> None:
@@ -195,18 +178,16 @@ async def _worker_main() -> None:
             pass
 
     logger.info("skillhub worker starting up")
-    collector, discover_scheduler, remediation_scheduler, license_scheduler, audit_scheduler = await _run_background_tasks()
+    collector, discover_scheduler, remediation_scheduler, audit_scheduler = await _run_background_tasks()
     logger.info("skillhub worker background tasks started")
 
     try:
         await stop_event.wait()
     finally:
-        # 逆序停止：audit → license → remediation → discover → collector →
+        # 逆序停止：audit → remediation → discover → collector →
         # 关闭进程级 httpx 客户端。
         if audit_scheduler is not None:
             await audit_scheduler.stop()
-        if license_scheduler is not None:
-            await license_scheduler.stop()
         if remediation_scheduler is not None:
             await remediation_scheduler.stop()
         if discover_scheduler is not None:
