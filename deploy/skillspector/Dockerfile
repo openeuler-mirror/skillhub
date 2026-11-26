@@ -83,7 +83,10 @@ RUN pip config set global.timeout 120 && \
 # 验证 SkillSpector 安装
 RUN skillspector --version
 
-# Jenkins 插件
+# Jenkins 插件改用华为云镜像源，加速 update-center 元数据与插件 .hpi 下载
+ENV JENKINS_UC=https://mirrors.huaweicloud.com/jenkins
+ENV JENKINS_UC_DOWNLOAD=https://mirrors.huaweicloud.com/jenkins
+
 RUN jenkins-plugin-cli --plugins \
     "workflow-aggregator:latest" \
     "git:latest" \
