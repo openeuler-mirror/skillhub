@@ -169,7 +169,7 @@ collector 不属于 `python skillcrawler/main.py discover` 进程。discover 退
 分批对**尚未复核**的审计做 LLM 二次判定：
 
 ```
-AuditLLMReviewScheduler（src/jobs/audit_llm_review.py）
+AuditLLMReviewScheduler（src/jobs/audit_llm_review_scheduler.py）
   ├── 查询 security_audits：
   │     details.skillspector_report.issues 非空
   │     且 details.llm_review 为空（或 status=failed 且 attempts < max_attempts）
@@ -263,7 +263,7 @@ AuditLLMReviewScheduler（src/jobs/audit_llm_review.py）
 
 复核日志统一由 `src/security/audit_review/log.py` 输出，前缀为
 `[AuditLLMReview] run=<run_id>`；底层 logger 名为
-`src.jobs.audit_llm_review.<scheduler|review|llm|queue|persistence|metrics>`，
+`src.jobs.audit_llm_review_scheduler.<scheduler|review|llm|queue|persistence|metrics>`，
 既可按前缀整体过滤，也可按子模块定位。`run_id` 在每轮 `run_once` 开始时生成
 （`YYYYmmdd-HHMMSS`），同一轮的所有日志可用 `grep "run=<run_id>"` 串联。
 
@@ -379,7 +379,7 @@ src/security/detector.py          ← 唯一核心（扫描逻辑 + Collector �
 
 src/api/services/security.py      ← 编排层
   └── SecurityService.audit_skill()
-src/jobs/audit_llm_review.py  ← 后台 LLM 误报复核（见 3.3）
+src/jobs/audit_llm_review_scheduler.py  ← 后台 LLM 误报复核（见 3.3）
   ├── AuditLLMReviewScheduler.run_once()
   └── start_audit_llm_review_scheduler()
 src/security/audit_review/review.py       ← 单条审计复核流程

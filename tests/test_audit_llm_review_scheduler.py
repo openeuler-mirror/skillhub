@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 from src.core.config import AuditLLMReviewConfig
-from src.jobs.audit_llm_review import (
+from src.jobs.audit_llm_review_scheduler import (
     AuditLLMReviewScheduler,
     ReviewDeadlineError,
 )
@@ -97,7 +97,7 @@ class TestMultiPass:
 class TestFetchPendingOrder:
     @pytest.mark.asyncio
     async def test_orders_by_community_then_risk_then_issue_count(self, monkeypatch):
-        import src.jobs.audit_llm_review as module
+        import src.jobs.audit_llm_review_scheduler as module
 
         captured: dict[str, str] = {}
 
@@ -155,9 +155,47 @@ class TestDeadline:
             )
 
 
+class TestSchedulerGating:
+    @pytest.mark.asyncio
+    async def test_loop_waits_for_first_round_done_before_window(self, monkeypatch):
+        """复核循环在进入每日窗口前等待上游（remediation）首轮完成信号。"""
+        import asyncio
+
+        remediation_first_round_done = asyncio.Event()
+        scheduler = AuditLLMReviewScheduler(
+            AuditLLMReviewConfig(api_key="test"),
+            remediation_first_round_done=remediation_first_round_done,
+        )
+        entered = asyncio.Event()
+
+        def fake_now():
+            entered.set()
+            # 固定返回窗口外时刻（默认窗口 01:00-08:00），进入 window is None 分支
+            return datetime(2026, 1, 1, 12, 0, 0, tzinfo=scheduler._tz)
+
+        async def fake_sleep(_target):
+            await asyncio.sleep(0)
+
+        monkeypatch.setattr(scheduler, "_now", fake_now)
+        monkeypatch.setattr(scheduler, "_sleep_until", fake_sleep)
+
+        await scheduler.start()
+        for _ in range(10):
+            await asyncio.sleep(0)
+        # 信号未 set：不应进入窗口循环（_now 未被调用）
+        assert entered.is_set() is False
+
+        remediation_first_round_done.set()
+        for _ in range(10):
+            await asyncio.sleep(0)
+        assert entered.is_set() is True
+
+        await scheduler.stop()
+
+
 class TestModelFallback:
     def test_explicit_values_win(self, monkeypatch):
-        import src.jobs.audit_llm_review as module
+        import src.jobs.audit_llm_review_scheduler as module
 
         monkeypatch.setattr(
             module,
@@ -182,7 +220,7 @@ class TestModelFallback:
         assert scheduler._api_key == "explicit-key"
 
     def test_falls_back_to_active_provider(self, monkeypatch):
-        import src.jobs.audit_llm_review as module
+        import src.jobs.audit_llm_review_scheduler as module
 
         monkeypatch.setattr(
             module,
@@ -201,7 +239,7 @@ class TestModelFallback:
         assert scheduler._api_key == "provider-key"
 
     def test_no_provider_config_keeps_empty(self, monkeypatch):
-        import src.jobs.audit_llm_review as module
+        import src.jobs.audit_llm_review_scheduler as module
 
         monkeypatch.setattr(
             module,

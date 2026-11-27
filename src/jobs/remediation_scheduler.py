@@ -31,10 +31,13 @@ class RemediationScheduler:
       wait 继续等待）。
     """
 
-    def __init__(self, round_done: asyncio.Event):
-        self._round_done = round_done
+    def __init__(self, discover_round_done: asyncio.Event):
+        self._discover_round_done = discover_round_done
         self._running = False
         self._task: asyncio.Task[None] | None = None
+        # 本调度器首轮补齐结束信号：供依赖其完成后启动的后台任务（如 LLM
+        # 审核）等待；区别于注入的 discover 每轮信号 _discover_round_done。
+        self.first_round_done = asyncio.Event()
 
     async def start(self) -> None:
         if self._running:
@@ -52,14 +55,16 @@ class RemediationScheduler:
             except asyncio.CancelledError:
                 pass
             self._task = None
+        # 释放等待者：停机可能取消尚未运行任何补齐的循环，置位首轮信号避免等待方挂起。
+        self.first_round_done.set()
         logger.info("%s scheduler stopped", LOG_PREFIX)
 
     async def _loop(self) -> None:
         while self._running:
-            await self._round_done.wait()
+            await self._discover_round_done.wait()
             if not self._running:
                 return
-            self._round_done.clear()
+            self._discover_round_done.clear()
             try:
                 await run_remediation_and_save()
             except asyncio.CancelledError:
@@ -67,6 +72,10 @@ class RemediationScheduler:
             except Exception:
                 # 单轮失败不退出调度器：记录后等待下一轮 discover 结束
                 logger.exception("%s round failed", LOG_PREFIX)
+            finally:
+                # 首轮（无论成功 / 异常 / 被取消）一旦结束即释放等待者；
+                # Event.set 幂等，后续每轮重复设置无副作用。
+                self.first_round_done.set()
 
 
 async def start_remediation_scheduler(

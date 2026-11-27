@@ -7,7 +7,7 @@
 - 一次性迁移 (run_migration)
 - discover 定时调度器（含首轮扫描与扫描内的 license 预检）
 - remediation 补齐调度器（discover 每轮结束后触发，跟随 discover 开关）
-- LLM 审核调度器（等待 discover 首轮完成后启动）
+- LLM 审核调度器（构造注入 remediation 首轮完成信号，循环内自行等待）
 
 启用开关与异常处理与原本挂在 API lifespan 时保持一致：单任务异常只记录日志
 不中断后续步骤，CancelledError 直接向上抛出以便干净停机。
@@ -30,7 +30,7 @@ from src.ai.embedding import close_embedding_service
 from src.ai.translation import close_translation_service
 from src.core.config import get_settings
 from src.core.logging import log_localtime
-from src.jobs.audit_llm_review import start_audit_llm_review_scheduler
+from src.jobs.audit_llm_review_scheduler import start_audit_llm_review_scheduler
 from src.jobs.discover_scheduler import start_discover_scheduler
 from src.jobs.migration import run_migration
 from src.jobs.remediation_scheduler import start_remediation_scheduler
@@ -148,14 +148,11 @@ async def _run_background_tasks():
     else:
         logger.info("discover scheduler not started, skipping remediation scheduler")
 
-    # LLM 审核调度器：依赖 migration 与 discover 首轮扫描完成后启动，
-    # 避免审核与首轮扫描并发争抢资源。
+    # LLM 审核调度器：与 remediation 等待 discover round_done 同一方式——通过构造
+    # 注入上游（remediation）首轮完成信号，由调度器自身在循环开始前等待。
     if settings.audit_llm_review.enabled:
-        if discover_scheduler is not None:
-            logger.info("starting audit llm review scheduler after discover first round")
-            await discover_scheduler.first_round_done.wait()
         try:
-            audit_scheduler = await start_audit_llm_review_scheduler()
+            audit_scheduler = await start_audit_llm_review_scheduler(remediation_scheduler)
             logger.info("audit llm review scheduler started")
         except asyncio.CancelledError:
             raise

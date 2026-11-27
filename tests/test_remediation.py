@@ -172,6 +172,21 @@ class TestRemediationScheduler:
         run_remediation.assert_awaited_once()
         # 消费后 clear，避免同一信号重复触发
         assert round_done.is_set() is False
+        # 首轮补齐结束后置位 first_round_done，供下游任务（如 LLM 审核）等待
+        assert scheduler.first_round_done.is_set() is True
+
+    async def test_stop_sets_first_round_done_without_round(self):
+        """即使未触发任何补齐轮，stop 也置位 first_round_done，避免等待方挂起。"""
+        import asyncio
+
+        from src.jobs.remediation_scheduler import RemediationScheduler
+
+        round_done = asyncio.Event()
+        scheduler = RemediationScheduler(round_done)
+        await scheduler.start()
+        assert scheduler.first_round_done.is_set() is False
+        await scheduler.stop()
+        assert scheduler.first_round_done.is_set() is True
 
 
 class TestSecurityBackfill:
