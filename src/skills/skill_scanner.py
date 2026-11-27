@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from src.ai.category_classifier import DeepSeekCategoryClassifier
+from src.ai.llm import LLM_SLOTS
 from src.utils.git_operations import GitOperations
 from src.core.categories import CANONICAL_CATEGORIES
 from src.security.audit_trigger import trigger_existing_skill_audit
@@ -843,13 +844,15 @@ class SkillScanner:
         if self.category_classifier is None:
             category_cache[skill_id] = declared_category
             return declared_category
-        category = await asyncio.to_thread(
-            self.category_classifier.classify,
-            skill_file=skill_file,
-            metadata=metadata,
-            content=content,
-            source_url=source_url,
-        )
+        # 与 audit 复核 / remediation 分类共享全局 LLM 信号量，避免并发调用 LLM。
+        async with LLM_SLOTS:
+            category = await asyncio.to_thread(
+                self.category_classifier.classify,
+                skill_file=skill_file,
+                metadata=metadata,
+                content=content,
+                source_url=source_url,
+            )
         category_cache[skill_id] = category
         return category
 

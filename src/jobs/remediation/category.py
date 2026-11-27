@@ -28,6 +28,7 @@ from typing import Any
 from sqlalchemy import and_, or_, text, update
 
 from src.ai.category_classifier import DeepSeekCategoryClassifier
+from src.ai.llm import LLM_SLOTS
 from src.core.database import AsyncSessionLocal
 from src.models.orm import Skill
 
@@ -117,13 +118,15 @@ async def _classify_rows(
     pairs: list[tuple[uuid.UUID, str]] = []
     for row in rows:
         try:
-            category = await asyncio.to_thread(
-                classifier.classify,
-                skill_file=Path(f"{row.name or row.id}/SKILL.md"),
-                metadata=row.extra_metadata,
-                content=row.content or "",
-                source_url=str(row.extra_metadata.get("source_url") or ""),
-            )
+            # 与 audit 复核共享全局 LLM 信号量，避免两处同时并发调用 LLM。
+            async with LLM_SLOTS:
+                category = await asyncio.to_thread(
+                    classifier.classify,
+                    skill_file=Path(f"{row.name or row.id}/SKILL.md"),
+                    metadata=row.extra_metadata,
+                    content=row.content or "",
+                    source_url=str(row.extra_metadata.get("source_url") or ""),
+                )
         except Exception:
             stats.failed += 1
             logger.exception("%s classify exception: skill_id=%s", LOG_PREFIX, row.id)
