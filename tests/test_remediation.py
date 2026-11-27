@@ -54,7 +54,7 @@ def row(table: str = "skills") -> _UnscoredRow:
 
 class TestRunRemediations:
     async def test_runs_all_tasks_in_order(self):
-        """orphan_cleanup → security → category → embedding → license 固定顺序执行。"""
+        """orphan_cleanup → security → category → embedding 固定顺序执行。"""
         order: list[str] = []
 
         def make_runner(name, stats):
@@ -69,16 +69,14 @@ class TestRunRemediations:
             patch.object(remediation, "_run_security", make_runner("security", {"a": 1})),
             patch.object(remediation, "_run_category", make_runner("category", {"b": 2})),
             patch.object(remediation, "_run_embedding", make_runner("embedding", {"c": 3})),
-            patch.object(remediation, "_run_license", make_runner("license", {"d": 4})),
         ):
             results = await run_remediations()
 
-        assert order == ["orphan_cleanup", "security", "category", "embedding", "license"]
+        assert order == ["orphan_cleanup", "security", "category", "embedding"]
         assert results["orphan_cleanup"]["orphan_skills_deleted"] == 0
         assert results["security"]["a"] == 1
         assert results["category"]["b"] == 2
         assert results["embedding"]["c"] == 3
-        assert results["license"]["d"] == 4
         for name in order:
             assert re.fullmatch(r"\d{2}:\d{2}:\d{2}", results[name]["duration"]), name
 
@@ -96,7 +94,6 @@ class TestRunRemediations:
             patch.object(remediation, "_run_security", broken),
             patch.object(remediation, "_run_category", ok),
             patch.object(remediation, "_run_embedding", ok),
-            patch.object(remediation, "_run_license", ok),
         ):
             results = await run_remediations()
 
@@ -104,8 +101,7 @@ class TestRunRemediations:
         assert results["orphan_cleanup"]["filled"] == 1
         assert results["category"]["filled"] == 1
         assert results["embedding"]["filled"] == 1
-        assert results["license"]["filled"] == 1
-        for name in ["orphan_cleanup", "security", "category", "embedding", "license"]:
+        for name in ["orphan_cleanup", "security", "category", "embedding"]:
             assert re.fullmatch(r"\d{2}:\d{2}:\d{2}", results[name]["duration"]), name
 
 
@@ -174,9 +170,11 @@ class TestRemediationScheduler:
         assert round_done.is_set() is False
         # 首轮补齐结束后置位 first_round_done，供下游任务（如 LLM 审核）等待
         assert scheduler.first_round_done.is_set() is True
+        # 每轮补齐结束同样置位 round_done，供 license 全量重判调度器消费
+        assert scheduler.round_done.is_set() is True
 
     async def test_stop_sets_first_round_done_without_round(self):
-        """即使未触发任何补齐轮，stop 也置位 first_round_done，避免等待方挂起。"""
+        """即使未触发任何补齐轮，stop 也置位 first_round_done / round_done，避免等待方挂起。"""
         import asyncio
 
         from src.jobs.remediation_scheduler import RemediationScheduler
@@ -185,8 +183,10 @@ class TestRemediationScheduler:
         scheduler = RemediationScheduler(round_done)
         await scheduler.start()
         assert scheduler.first_round_done.is_set() is False
+        assert scheduler.round_done.is_set() is False
         await scheduler.stop()
         assert scheduler.first_round_done.is_set() is True
+        assert scheduler.round_done.is_set() is True
 
 
 class TestSecurityBackfill:
