@@ -1,12 +1,14 @@
-"""启动后台补 license：为 license_compliant 缺口的 skill 行重新判定 license。
+"""license 全量重判调度器与实现。
 
-自愈缺口：discover 扫描内的 license 预检在降级路径下会留空（准入清单不可用 /
-仓库文件树不可用 / checker 构建失败），且内容不变时 reconcile 不重扫、缺口不会
-自行消失；本任务独立于扫描，全局扫描缺口行并重新判定，写回三态。
+license 全量重判（``relicense_all``）对 skills / skill_versions 全部行重新判定
+license 三态，成本较高（全量 git 物化 / 远程拉取），不适合随 discover 每轮内联。
+本模块同时承载实现与调度：
 
-缺口口径：``license_compliant IS NULL``（从未得出确定结论的行）。不能用
-``license IS NULL``：missing / unknown 时 license 也是 NULL，但 flag 已是 0
-（确定结论「不合规」），不该重跑。两张表 skills / skill_versions 都扫。
+- 全量重判实现 ``relicense_all``：keyset 分页遍历两张表全部行并重新判定，
+  覆盖写回三态，使历史结论随最新准入清单刷新；
+- 调度器 ``LicenseRelicensingScheduler``：监听 ``RemediationScheduler.round_done``，
+  remediation 每轮结束后触发一次 ``relicense_all()``，结果单独落盘
+  ``license-relicensing-<ts>.json``。
 
 判定与扫描路径共用 ``LicenseChecker`` / ``verdict_to_flag`` /
 ``verdict_to_license``（src/skills/license），口径一致；每轮构建一次
@@ -14,14 +16,15 @@ checker（required=False），整轮复用，finally close。
 
 并发安全：
 - pg_advisory_lock 与其它补齐任务互斥，锁被占用时跳过本轮；
-- 写库用 ``WHERE id=:id AND license_compliant IS NULL`` 条件更新，永不覆盖
-  已判定值；error（flag 为 None）不写库，保留 NULL 等下一轮自愈。
+- 写库用 ``WHERE id=:id`` 无条件覆盖，error（flag 为 None）不写库，保留原值
+  等下一轮。
 
-批次短事务（与 security / category 同款三段式，判定含 git / 文件读取，
-期间不占 DB 连接）：
-  ① 短会话 keyset 读一批缺口行（JOIN skill_repos 取 repo_url / local_path）→ 关闭
+批次短事务（判定含 git / 文件读取，期间不占 DB 连接）：
+  ① 短会话 keyset 读一批行（JOIN skill_repos 取 repo_url / local_path）→ 关闭
   ② 无 DB 连接逐条判定（checker.check 放线程池）
-  ③ 短会话按 id 排序条件 UPDATE → commit → 关闭
+  ③ 短会话按 id 排序 UPDATE → commit → 关闭
+
+触发链：discover 每轮 → remediation 每轮 → license 全量重判每轮。
 """
 
 from __future__ import annotations
@@ -30,15 +33,16 @@ import asyncio
 import logging
 import uuid
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any
 
 from sqlalchemy import text
 
-from src.core.config import get_settings
+from src.core.config import LicenseRelicensingConfig, get_settings
 from src.core.database import AsyncSessionLocal
 
 logger = logging.getLogger(__name__)
-LOG_PREFIX = "[Remediation][License]"
+LOG_PREFIX = "[LicenseRelicensing]"
 
 # advisory lock 的 bigint key（pg_advisory_lock 单参数版）
 _LICENSE_LOCK_KEY = 742_301_990_125
@@ -46,7 +50,7 @@ _LICENSE_LOCK_KEY = 742_301_990_125
 # 单批行数：批内逐条判定（含 git 物化 / 远程缓存命中），批大小只影响一次事务的写入行数
 CHUNK_SIZE = 32
 
-# 缺口覆盖两张表：latest 行 + 各 tag 版本行。
+# 覆盖两张表：latest 行 + 各 tag 版本行。
 _RECORD_TABLES = ("skills", "skill_versions")
 
 
@@ -58,7 +62,7 @@ class LockBusyError(RuntimeError):
 class BackfillStats:
     """一轮补 license 任务的统计。"""
 
-    total: int = 0           # 扫描到的缺口行数（license_compliant IS NULL）
+    total: int = 0           # 扫描到的全部行数
     checked: int = 0         # 成功写入三态的行数
     compliant: int = 0       # 判定为合规（flag=1）的行数
     non_compliant: int = 0   # 判定为不合规（flag=0）的行数
@@ -92,14 +96,13 @@ class _UncheckedRow:
 async def _fetch_chunk(
     table: str, after_id: uuid.UUID | None, limit: int
 ) -> list[_UncheckedRow]:
-    """keyset 分页读取一张表的一批缺口行（短会话）。"""
-    cursor_cond = "AND s.id > :after_id" if after_id is not None else ""
+    """keyset 分页读取一张表的一批行（短会话）。"""
+    cursor_cond = "WHERE s.id > :after_id" if after_id is not None else ""
     sql = text(
         f"""
         SELECT s.id, s.skill_id, s.source_url, s.extra_metadata, r.url, r.local_path
         FROM {table} s
         JOIN skill_repos r ON r.id = s.skill_repo_id
-        WHERE s.license_compliant IS NULL
         {cursor_cond}
         ORDER BY s.id
         LIMIT :limit
@@ -129,7 +132,7 @@ async def _judge_rows(
     rows: list[_UncheckedRow], checker: Any, stats: BackfillStats
 ) -> list[tuple[str, uuid.UUID, str | None, int]]:
     """逐条判定（同步 git/文件读取放线程池），返回可写库的
-    ``(table, id, license_type, flag)`` 四元组。error 不写库，留 NULL 等下轮。"""
+    ``(table, id, license_type, flag)`` 四元组。error 不写库，保留原值等下轮。"""
     from src.skills.license.runtime import verdict_to_flag, verdict_to_license
     from src.skills.license.scanner import derive_skill_dir
 
@@ -170,7 +173,7 @@ async def _judge_rows(
 async def _write_results(
     pairs: list[tuple[str, uuid.UUID, str | None, int]],
 ) -> int:
-    """条件更新：只写仍为空的行，永不覆盖已有结论。按 id 排序写消除并发死锁。
+    """无条件覆盖已有结论。按 id 排序写消除并发死锁。
 
     license 结论纳入 is_complete 口径（见 skill_readiness.is_skill_complete）：
     写结论时联动维护 skills.is_complete，让 license_compliant=0 的行从列表/
@@ -190,12 +193,12 @@ async def _write_results(
                 statement = text(
                     f"UPDATE {table} SET license = :license, license_compliant = :flag, "
                     f"is_complete = {complete_expr} "
-                    f"WHERE id = :id AND license_compliant IS NULL"
+                    f"WHERE id = :id"
                 )
             else:
                 statement = text(
                     f"UPDATE {table} SET license = :license, license_compliant = :flag "
-                    f"WHERE id = :id AND license_compliant IS NULL"
+                    f"WHERE id = :id"
                 )
             result = await session.execute(
                 statement,
@@ -206,18 +209,18 @@ async def _write_results(
     return updated
 
 
-async def backfill_missing_licenses(chunk_size: int = CHUNK_SIZE) -> BackfillStats:
-    """补跑所有 license 缺口行；锁被占用时抛 LockBusyError，由调用方决定跳过。"""
+async def relicense_all(chunk_size: int = CHUNK_SIZE) -> BackfillStats:
+    """全量重判所有 license 行；锁被占用时抛 LockBusyError，由调用方决定跳过。"""
     from src.skills.license.runtime import build_checker
 
     stats = BackfillStats()
-    logger.info("%s backfill started", LOG_PREFIX)
+    logger.info("%s relicense started", LOG_PREFIX)
     async with AsyncSessionLocal() as lock_session:
         locked = await lock_session.execute(
             text("SELECT pg_try_advisory_lock(:key)"), {"key": _LICENSE_LOCK_KEY}
         )
         if not locked.scalar():
-            raise LockBusyError("license backfill lock is held by another task")
+            raise LockBusyError("license relicense lock is held by another task")
         try:
             try:
                 checker = await asyncio.to_thread(build_checker, None, required=False)
@@ -240,7 +243,7 @@ async def backfill_missing_licenses(chunk_size: int = CHUNK_SIZE) -> BackfillSta
                         after_id = rows[-1].id
                         stats.total += len(rows)
                         logger.info(
-                            "%s chunk: table=%s gap_rows=%d cursor=%s",
+                            "%s chunk: table=%s rows=%d cursor=%s",
                             LOG_PREFIX, table, len(rows), after_id,
                         )
 
@@ -253,7 +256,7 @@ async def backfill_missing_licenses(chunk_size: int = CHUNK_SIZE) -> BackfillSta
             finally:
                 await asyncio.to_thread(checker.close)
             logger.info(
-                "%s backfill finished: total=%d checked=%d compliant=%d "
+                "%s relicense finished: total=%d checked=%d compliant=%d "
                 "non_compliant=%d failed=%d",
                 LOG_PREFIX, stats.total, stats.checked, stats.compliant,
                 stats.non_compliant, stats.failed,
@@ -263,3 +266,114 @@ async def backfill_missing_licenses(chunk_size: int = CHUNK_SIZE) -> BackfillSta
             await lock_session.execute(
                 text("SELECT pg_advisory_unlock(:key)"), {"key": _LICENSE_LOCK_KEY}
             )
+
+
+class LicenseRelicensingScheduler:
+    """remediation 每轮结束后触发一轮 license 全量重判的后台任务。
+
+    - ``remediation_round_done``：RemediationScheduler 每轮结束都会 set 的
+      信号；本任务消费后 clear，下轮结束再次 set。
+    - ``first_round_done``：本调度器首轮全量重判结束信号（当前无下游等待，
+      保留与 remediation / audit 对称，便于未来接续）。
+    """
+
+    def __init__(
+        self,
+        config: LicenseRelicensingConfig,
+        remediation_round_done: asyncio.Event,
+    ):
+        self._config = config
+        self._remediation_round_done = remediation_round_done
+        self._running = False
+        self._task: asyncio.Task[None] | None = None
+        self.first_round_done = asyncio.Event()
+
+    async def start(self) -> None:
+        if self._running:
+            return
+        self._running = True
+        self._task = asyncio.create_task(self._loop())
+        logger.info("%s scheduler started", LOG_PREFIX)
+
+    async def stop(self) -> None:
+        self._running = False
+        if self._task is not None:
+            self._task.cancel()
+            try:
+                await self._task
+            except asyncio.CancelledError:
+                pass
+            self._task = None
+        # 释放等待者：停机可能取消尚未运行任何重判的循环，置位首轮信号避免等待方挂起。
+        self.first_round_done.set()
+        logger.info("%s scheduler stopped", LOG_PREFIX)
+
+    async def _loop(self) -> None:
+        while self._running:
+            await self._remediation_round_done.wait()
+            if not self._running:
+                return
+            self._remediation_round_done.clear()
+            try:
+                await self._run_once()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                # 单轮失败不退出调度器：记录后等待下一轮 remediation 结束
+                logger.exception("%s round failed", LOG_PREFIX)
+            finally:
+                # 首轮（无论成功 / 异常 / 被取消）一旦结束即释放等待者；
+                # Event.set 幂等，后续每轮重复设置无副作用。
+                self.first_round_done.set()
+
+    async def _run_once(self) -> None:
+        if not get_settings().license_check.enabled:
+            logger.info("%s skipped: license check disabled", LOG_PREFIX)
+            return
+
+        started_at = datetime.now()
+        try:
+            stats = await relicense_all()
+        except LockBusyError:
+            logger.info("%s skipped: lock held by another task", LOG_PREFIX)
+            return
+        self._save_result(started_at, stats.as_dict())
+
+    def _save_result(self, started_at: datetime, stats: dict[str, Any]) -> None:
+        from src.skills.discover_result import save_discover_result_file
+
+        document = {
+            "started_at": started_at.isoformat(timespec="seconds"),
+            "finished_at": datetime.now().isoformat(timespec="seconds"),
+            "license_relicensing": stats,
+        }
+        saved = save_discover_result_file(
+            document,
+            result_dir=self._config.result_dir,
+            file_prefix="license-relicensing",
+            log=False,
+        )
+        logger.info("%s result saved to %s", LOG_PREFIX, saved or "<write failed>")
+
+
+async def start_license_relicensing_scheduler(
+    remediation_scheduler: Any,
+) -> LicenseRelicensingScheduler | None:
+    """创建并启动 license 全量重判调度器；未启用或 remediation 未启动时返回 None。
+
+    开关 ``license_relicensing.enabled``（默认关闭，成本高）；remediation 未
+    启动（discover 关闭）时 license 全量重判没有触发源，也返回 None。返回的
+    调度器由 worker 持有，关闭时调用 ``stop``。
+    """
+    settings = get_settings()
+    if not settings.license_relicensing.enabled:
+        logger.info("%s disabled (license_relicensing.enabled=false)", LOG_PREFIX)
+        return None
+    if remediation_scheduler is None:
+        logger.info("%s disabled (remediation_scheduler not started)", LOG_PREFIX)
+        return None
+    scheduler = LicenseRelicensingScheduler(
+        settings.license_relicensing, remediation_scheduler.round_done
+    )
+    await scheduler.start()
+    return scheduler

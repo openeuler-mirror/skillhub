@@ -284,8 +284,9 @@ class LicenseCheckConfig(BaseModel):
     - ``license``：具体 license 类型（归一化 SPDX 表达式）；
     - ``license_compliant``：三态 1/0/NULL（失败保持原值）。
 
-    两个字段目前仅作为元数据记录，不参与数据可见性过滤；全量复核与
-    可见性限制策略后续由其他开发者统一规划实现。
+    ``license`` 仅作元数据记录；
+    ``license_compliant`` 为三态标记，其中 0（不合规）通过 ``is_complete`` 联动
+    使 skill 从列表/搜索/统计口径隐藏；
     """
 
     # 是否启用 license 预检；关闭后 discover 不写 license / license_compliant，
@@ -293,6 +294,18 @@ class LicenseCheckConfig(BaseModel):
     enabled: bool = True
     gate: LicenseGateConfig = Field(default_factory=LicenseGateConfig)
     repo: LicenseRepoConfig = Field(default_factory=LicenseRepoConfig)
+
+
+class LicenseRelicensingConfig(BaseModel):
+    """后台 license 全量重判调度配置。
+
+    跟随 remediation 每轮结束触发（discover → remediation → license 链），
+    对 skills / skill_versions 全部行重新判定 license 三态，让历史结论随
+    准入清单刷新。成本较高（全量 git 物化 / 远程拉取），默认关闭。
+    """
+
+    enabled: bool = True
+    result_dir: str = ""  # 每轮结果 JSON 保存目录；空则用 storage.local_path/logs
 
 
 class LoggingConfig(BaseSettings):
@@ -322,6 +335,7 @@ class Settings(BaseSettings):
     discover_scheduler: DiscoverSchedulerConfig = Field(default_factory=DiscoverSchedulerConfig)
     audit_llm_review: AuditLLMReviewConfig = Field(default_factory=AuditLLMReviewConfig)
     license_check: LicenseCheckConfig = Field(default_factory=LicenseCheckConfig)
+    license_relicensing: LicenseRelicensingConfig = Field(default_factory=LicenseRelicensingConfig)
     logging: LoggingConfig = Field(default_factory=LoggingConfig)
     ai: AIConfig = Field(default_factory=AIConfig)
     openeuler_repos: list[SkillRepoEntry] = Field(default_factory=list)
@@ -347,6 +361,7 @@ class Settings(BaseSettings):
             discover_scheduler=DiscoverSchedulerConfig(**data.get("discover_scheduler", {})),
             audit_llm_review=AuditLLMReviewConfig(**data.get("audit_llm_review", {})),
             license_check=LicenseCheckConfig(**data.get("license_check", {})),
+            license_relicensing=LicenseRelicensingConfig(**data.get("license_relicensing", {})),
             logging=LoggingConfig(**data.get("logging", {})),
             ai=AIConfig(**data.get("ai", {})),
             openeuler_repos=data.get("openeuler_repos", []) or [],

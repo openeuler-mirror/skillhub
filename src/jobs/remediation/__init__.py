@@ -10,8 +10,6 @@ LLM 超时、写库中断），且内容不变时 reconcile 不重扫、缺口�
 - category：``category`` 缺口 → ``src/jobs/remediation/category.py``（分类器补跑）；
 - embedding：``embedding`` 缺口 → ``src/jobs/remediation/embedding_indexer.py`` 的
   ``embed_missing``（向量补建）；
-- license：``license_compliant`` 缺口 → ``src/jobs/remediation/license.py``（复用
-  discover 预检的 LicenseChecker 重新判定三态，覆盖扫描内预检降级留空的行）；
 - orphan_cleanup：``skill_repo_id`` 悬空的孤儿 skill / skill_version 清理，
   修复仓库删除时外键 CASCADE 未生效留下的残留（``SkillRepository
   .delete_orphan_skills``）——在衍生字段补齐前先行执行。
@@ -39,7 +37,7 @@ LOG_PREFIX = "[Remediation]"
 
 
 # ── 补齐任务：run_remediations 依次执行 orphan_cleanup / security / category /
-# embedding / license ── 各任务同款：局部导入实现 → 调用 → 锁冲突记 skipped；
+# embedding ── 各任务同款：局部导入实现 → 调用 → 锁冲突记 skipped；
 # 单任务异常由 run_remediations 兜底记入该任务统计。
 
 
@@ -103,25 +101,7 @@ async def _run_embedding() -> dict[str, Any]:
         return {"skipped": "reindex lock held by another task"}
 
 
-async def _run_license() -> dict[str, Any]:
-    if not get_settings().license_check.enabled:
-        logger.info("%s license skipped: license check disabled", LOG_PREFIX)
-        return {"skipped": "license check disabled"}
-
-    from src.jobs.remediation.license import (
-        LockBusyError as LicenseLockBusyError,
-        backfill_missing_licenses,
-    )
-
-    try:
-        stats = await backfill_missing_licenses()
-        return stats.as_dict()
-    except LicenseLockBusyError:
-        logger.info("%s license skipped: lock held by another task", LOG_PREFIX)
-        return {"skipped": "license backfill lock held by another task"}
-
-
-# 补齐任务执行顺序：orphan_cleanup → security → category → embedding → license。
+# 补齐任务执行顺序：orphan_cleanup → security → category → embedding。
 # orphan_cleanup 先清孤儿行，避免后续扫描重建时触发 skill_id 唯一键冲突；
 # 其余字段缺口互不影响。按函数名解析而非直接引用，便于测试替换单个任务实现。
 _REMEDIATION_TASKS = (
@@ -129,7 +109,6 @@ _REMEDIATION_TASKS = (
     ("security", "_run_security"),
     ("category", "_run_category"),
     ("embedding", "_run_embedding"),
-    ("license", "_run_license"),
 )
 
 
@@ -142,10 +121,10 @@ def _format_duration(seconds: float) -> str:
 
 
 async def run_remediations() -> dict[str, Any]:
-    """依次补跑 orphan_cleanup 及 security / category / embedding / license 缺口。
+    """依次补跑 orphan_cleanup 及 security / category / embedding 缺口。
 
     orphan_cleanup 先清 skill_repo_id 悬空的孤儿行，避免后续扫描重建时触发
-    skill_id 唯一键冲突；四类衍生字段缺口互不影响，顺序仅为固定执行顺序。
+    skill_id 唯一键冲突；三类衍生字段缺口互不影响，顺序仅为固定执行顺序。
     返回 ``{任务名: 统计 dict}``（每个任务的统计 dict 额外含 ``duration``，
     HH:MM:SS 时分秒耗时），随 discover 结果 JSON 落盘；单任务异常只记录在
     该任务的统计里，不影响后续任务。

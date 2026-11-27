@@ -25,10 +25,12 @@ LOG_PREFIX = "[Remediation]"
 class RemediationScheduler:
     """discover 每轮结束后触发一轮补齐的后台任务。
 
-    - ``round_done``：DiscoverScheduler 每轮结束都会 set 的信号；本任务消费后
-      clear，下轮结束再次 set。clear 在运行前完成，若运行期间再有一轮结束
-      （discover 每轮之间隔一天，实际不会发生），信号也不会被吞（处理完会回到
-      wait 继续等待）。
+    - ``_discover_round_done``：DiscoverScheduler 每轮结束都会 set 的信号；本
+      任务消费后 clear，下轮结束再次 set。clear 在运行前完成，若运行期间再有一轮
+      结束（discover 每轮之间隔一天，实际不会发生），信号也不会被吞（处理完会
+      回到 wait 继续等待）。
+    - ``round_done``：本调度器每轮补齐结束都会 set 的信号，供 license 全量重判
+      调度器消费（每轮 set，消费者 clear）。
     """
 
     def __init__(self, discover_round_done: asyncio.Event):
@@ -38,6 +40,9 @@ class RemediationScheduler:
         # 本调度器首轮补齐结束信号：供依赖其完成后启动的后台任务（如 LLM
         # 审核）等待；区别于注入的 discover 每轮信号 _discover_round_done。
         self.first_round_done = asyncio.Event()
+        # 本调度器每轮补齐结束信号：供 license 全量重判调度器消费（每轮 set，
+        # 消费者 clear）；区别于首轮信号 first_round_done。
+        self.round_done = asyncio.Event()
 
     async def start(self) -> None:
         if self._running:
@@ -55,8 +60,10 @@ class RemediationScheduler:
             except asyncio.CancelledError:
                 pass
             self._task = None
-        # 释放等待者：停机可能取消尚未运行任何补齐的循环，置位首轮信号避免等待方挂起。
+        # 释放等待者：停机可能取消尚未运行任何补齐的循环，置位首轮 / 每轮信号
+        # 避免等待方挂起。
         self.first_round_done.set()
+        self.round_done.set()
         logger.info("%s scheduler stopped", LOG_PREFIX)
 
     async def _loop(self) -> None:
@@ -76,6 +83,8 @@ class RemediationScheduler:
                 # 首轮（无论成功 / 异常 / 被取消）一旦结束即释放等待者；
                 # Event.set 幂等，后续每轮重复设置无副作用。
                 self.first_round_done.set()
+                # 每轮结束（无论成功 / 异常）释放 license 全量重判等待者。
+                self.round_done.set()
 
 
 async def start_remediation_scheduler(
