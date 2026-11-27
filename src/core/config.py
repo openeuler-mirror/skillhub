@@ -301,7 +301,7 @@ class LicenseRelicensingConfig(BaseModel):
 
     跟随 remediation 每轮结束触发（discover → remediation → license 链），
     对 skills / skill_versions 全部行重新判定 license 三态，让历史结论随
-    准入清单刷新。成本较高（全量 git 物化 / 远程拉取），默认关闭。
+    准入清单刷新。成本较高（全量 git 物化 / 远程拉取），默认开启。
     """
 
     enabled: bool = True

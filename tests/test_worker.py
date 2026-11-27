@@ -23,7 +23,7 @@ def _settings(
     *,
     discover_enabled: bool = True,
     audit_enabled: bool = True,
-    license_enabled: bool = False,
+    license_enabled: bool = True,
 ) -> SimpleNamespace:
     return SimpleNamespace(
         security=SimpleNamespace(enable_audit=False),
@@ -57,7 +57,7 @@ async def test_audit_receives_remediation_scheduler_as_upstream():
         return "audit-scheduler"
 
     with (
-        patch.object(worker, "settings", _settings()),
+        patch.object(worker, "settings", _settings(license_enabled=False)),
         patch.object(worker, "run_migration", AsyncMock()),
         patch.object(worker, "start_discover_scheduler", start_discover),
         patch.object(worker, "start_remediation_scheduler", start_remediation),
@@ -68,7 +68,7 @@ async def test_audit_receives_remediation_scheduler_as_upstream():
 
     assert received["upstream"] is remediation
     assert result == (None, discover, remediation, None, "audit-scheduler")
-    # license_relicensing 默认关闭，不应启动 license 全量重判调度器
+    # 关闭 license_relicensing 时不启动 license 全量重判调度器
     start_license.assert_not_awaited()
 
 
@@ -91,7 +91,7 @@ async def test_audit_start_failure_is_isolated():
         patch.object(worker, "run_migration", AsyncMock()),
         patch.object(worker, "start_discover_scheduler", start_discover),
         patch.object(worker, "start_remediation_scheduler", start_remediation),
-        patch.object(worker, "start_license_relicensing_scheduler", AsyncMock()),
+        patch.object(worker, "start_license_relicensing_scheduler", AsyncMock(return_value=None)),
         patch.object(worker, "start_audit_llm_review_scheduler", start_audit),
     ):
         result = await asyncio.wait_for(worker._run_background_tasks(), timeout=1)
@@ -119,7 +119,7 @@ async def test_audit_disabled_skips_audit():
         patch.object(worker, "run_migration", AsyncMock()),
         patch.object(worker, "start_discover_scheduler", start_discover),
         patch.object(worker, "start_remediation_scheduler", start_remediation),
-        patch.object(worker, "start_license_relicensing_scheduler", AsyncMock()),
+        patch.object(worker, "start_license_relicensing_scheduler", AsyncMock(return_value=None)),
     ):
         result = await asyncio.wait_for(worker._run_background_tasks(), timeout=1)
 
@@ -137,7 +137,7 @@ async def test_audit_without_discover_gets_none_upstream():
     with (
         patch.object(worker, "settings", _settings(discover_enabled=False)),
         patch.object(worker, "run_migration", AsyncMock()),
-        patch.object(worker, "start_license_relicensing_scheduler", AsyncMock()),
+        patch.object(worker, "start_license_relicensing_scheduler", AsyncMock(return_value=None)),
         patch.object(worker, "start_audit_llm_review_scheduler", start_audit),
     ):
         result = await asyncio.wait_for(worker._run_background_tasks(), timeout=1)

@@ -153,7 +153,7 @@ async def _run_background_tasks():
         logger.info("discover scheduler not started, skipping remediation scheduler")
 
     # license 全量重判：独立任务，在 remediation 每轮结束后触发；开关
-    # license_relicensing.enabled（默认关闭，成本高），且依赖 remediation 已启动。
+    # license_relicensing.enabled（默认开启），且依赖 remediation 已启动。
     if settings.license_relicensing.enabled and remediation_scheduler is not None:
         logger.info("starting license relicensing scheduler")
         try:

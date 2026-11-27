@@ -242,7 +242,7 @@ erDiagram
 `license_compliant`（`1` 合规 / `0` 不合规 / `NULL` 未检查）两个字段，由
 discover 扫描内的 license 预检维护。其中 `license_compliant` 参与完备性判定
 （`0` 判为不合规视为不完备，从列表/搜索/统计口径排除；`1`/`NULL` 不拦截），
-`license` 仍仅作元数据记录；全量复核策略后续统一规划。
+`license` 仍仅作元数据记录；license 全量重判由 remediation 覆盖刷新。
 
 ---
 
@@ -604,7 +604,7 @@ license 相关说明：
   `license_compliant`（1/0/NULL）字段；
 - `license_compliant` 参与完备性判定（`0` 判为不合规视为不完备，从列表/搜索/统计
   口径排除；`1`/`NULL` 不拦截），`license` 仅作元数据记录；
-- license 全量复核与可见性限制策略后续由其他开发者统一规划实现。
+- license 由 remediation 全量重判覆盖刷新（keyset 分页遍历全部行，覆盖写回三态）。
 
 #### 4.3.7 一键部署
 
