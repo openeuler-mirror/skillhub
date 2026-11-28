@@ -60,10 +60,10 @@ class SkillResponse(SkillBase):
     category_label: str | None = None
     risk_score: int | None = None
     # 当前 skill 实际使用的 license 类型（归一化 SPDX 表达式，如 ``MIT`` /
-    # ``MIT AND Apache-2.0``）。由 discover 预检维护；
+    # ``MIT AND Apache-2.0``）。由 discover license判定维护；
     # None 表示尚未检查或未识别出具体 license。
     license: str | None = None
-    # license 合规三态（由 discover 预检维护）：
+    # license 合规三态（由 discover license判定维护）：
     #   1    = 已检查且合规
     #   0    = 已检查但不合规
     #   None = 尚未检查或检查失败

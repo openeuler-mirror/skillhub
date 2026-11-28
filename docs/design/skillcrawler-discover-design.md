@@ -90,7 +90,7 @@ flowchart TD
 | `src/skills/skill_manager.py` | 仓库同步、状态、扫描与存储编排 |
 | `src/utils/git_operations.py` | clone、fetch、Tag 两阶段拉取、tree hash、blob 物化 |
 | `src/skills/skill_parser.py` | SKILL.md 查找、跳过规则、URL/ID 辅助逻辑 |
-| `src/skills/skill_scanner.py` | latest/Tag 扫描、分类、安全检测触发、license 预检 |
+| `src/skills/skill_scanner.py` | latest/Tag 扫描、分类、安全检测触发、license 判定 |
 | `src/skills/license/` | 门禁同源 license 判定、仓库文件树准备、准入清单加载 |
 | `src/ai/category_classifier.py` | Category 规则和模型调用 |
 | `src/models/repository.py` | Skills、SkillVersions、SecurityAudit 持久化 |
@@ -112,7 +112,7 @@ discover_configured_skill_repository(request)            # 主入口
 └── 已变 → _discover_and_store_skills(...)                # 扫描并存储（透传 skill_paths / skill_path_filter）
 
 _discover_and_store_skills()
-├── _ensure_license_checker()                               # 本轮首次扫描前构建/复用 checker（失败则跳过预检）
+├── _ensure_license_checker()                               # 本轮首次扫描前构建/复用 checker（失败则跳过判定）
 ├── _discover_skills()                                      # 扫描并返回 Skill/SkillVersion 列表
 ├── _count_unique_skills(latest_skills)                     # 去重计数
 ├── skill_repository.store_skills_and_versions(...)         # skills/skill_versions表入库（含 license 字段）
@@ -135,15 +135,15 @@ start_scan(..., skill_paths, skill_path_filter)          # skill_paths 已在上
 ├── load_scan_records(repo.id)                           # DB：已有 skills + versions
 ├── _scan_latest_skills(skill_paths, ...)                # 只扫上游传入的 skill_paths（部分扫描时已收窄）
 │   ├── get_skill_tree_hashes(..., 'HEAD')               # 1 次批量 rev-parse
-│   └── per skill：git show → build_skill_id → 分类 → 安全检测 → license 预检
+│   └── per skill：git show → build_skill_id → 分类 → 安全检测 → license 判定
 └── _scan_tagged_skills（per tag）
     ├── list_skill_paths_for_ref(..., ref)               # 1 次 ls-tree -r 独立发现该 Tag 的 SKILL.md
     │   └── skill_path_filter 非空 → 只保留登记的 SKILL.md（部分扫描）
     ├── get_skill_tree_hashes(..., ref)                  # 1 次批量 rev-parse
-    └── per skill：git show → 分类 → 安全检测 → license 预检
+    └── per skill：git show → 分类 → 安全检测 → license 判定
 ```
 
-license 预检使用本轮 discover 复用的 `LicenseChecker`，结果只写入
+license 增量判定使用本轮 discover 复用的 `LicenseChecker`，结果只写入
 `license` / `license_compliant` 两个字段；**不满足 license 要求不会跳过或删除
 skill**，但 `license_compliant` 判为 `0`（不合规）会使 is_complete=false，从列表/
 搜索/统计口径排除；`license` 仅作元数据记录。详见 §6.4。
@@ -194,8 +194,7 @@ owner 的三种贡献。配置格式以 openEuler-skills 仓库的真实 `skill.
 discover扫描结束后，采集 skill 级统计（`_collect_skill_stats_safe()`），并写入
 `discover-<时间戳>.json` 结果文件。
 
-后台 `discover_scheduler` 按配置时刻触发下一轮扫描；CLI 模式不走调度器，
-但扫描阶段同样执行 license 预检。
+后台 `discover_scheduler` 按配置时刻触发下一轮扫描。
 
 ## 2.2 贡献方式一：`skill_repos` 整仓贡献
 
@@ -561,10 +560,10 @@ flowchart TD
         L2 --> LG{"④ 门禁不过？<br/>读取失败 / 正文<100字 / 缺 name·description"}
         LG -->|是| LSKIP
         LG -->|否| L6["⑤ 取 tree_hash / skill_author / skill_platform<br/>（ tree_hash 来自上一步批量计算，缺失为 None ）"]
-        L6 --> L3["⑥ 构建 Skill 操作（ 见 §6.3 ）<br/>version='latest'、version_source='branch_head'<br/>同步执行 license 预检，产出 latest Skill record"]
+        L6 --> L3["⑥ 构建 Skill 操作（ 见 §6.3 ）<br/>version='latest'、version_source='branch_head'<br/>同步执行 license 增量判定，产出 latest Skill record"]
         L3 --> L7["▲ append 到 latest 结果列表 discovered"]
         L7 --> L4{"⑦ frontmatter 声明 version？"}
-        L4 -->|是| LMETA["⑧ 构建 Skill 操作（ 见 §6.3 ）<br/> version=声明值、version_source='metadata'<br/>同样执行 license 预检，产出声明版本行 SkillVersion<br/>append 到 metadata_version_rows（ 该 skill 后续 tag 扫描一并跳过 ）"]
+        L4 -->|是| LMETA["⑧ 构建 Skill 操作（ 见 §6.3 ）<br/> version=声明值、version_source='metadata'<br/>同样执行 license 增量判定，产出声明版本行 SkillVersion<br/>append 到 metadata_version_rows（ 该 skill 后续 tag 扫描一并跳过 ）"]
         L4 -->|否| LDONE["该 skill 处理完"]
         LMETA --> LDONE
     end
@@ -578,7 +577,7 @@ flowchart TD
     subgraph TSKILL["逐 SKILL.md"]
         T3{"构建 SkillVersion 前检查是否跳过：<br/>1.门禁不通过（逐 tag 重新校验）<br/>2.HEAD 阶段已记录跳过：声明 version<br/>3.tree_hash 或 commit 已见（去重）"}
         T3 -->|是| TSKIP["跳过"]
-        T3 -->|否| T4["构建 Skill 操作（ 见 §6.3 ）<br/>version=该 Tag 的 SKILL.md 声明值（无声明则用 tag 名）、version_source='tag'<br/>同样执行 license 预检，产出 Tag 版本行 SkillVersion"]
+        T3 -->|否| T4["构建 Skill 操作（ 见 §6.3 ）<br/>version=该 Tag 的 SKILL.md 声明值（无声明则用 tag 名）、version_source='tag'<br/>同样执行 license 增量判定，产出 Tag 版本行 SkillVersion"]
         T4 --> T5{"version 重复？（构建后）"}
         T5 -->|是| TSKIP
         T5 -->|否| TDONE["Tag 版本行完成"]
@@ -590,7 +589,7 @@ flowchart TD
 ```
 
 license 不再是 discover 的跳过条件：构建 latest / 声明版本 / Tag 版本时都会做一次
-license 预检，结果写入 record 的 `license` 与 `license_compliant`。`license_compliant`
+license 增量判定，结果写入 record 的 `license` 与 `license_compliant`。`license_compliant`
 参与完备性判定（`0` 判为不合规视为不完备），`license` 仅作元数据记录。判定细节见 §6.4。
 
 ## 6.1 latest Skill
@@ -721,7 +720,7 @@ flowchart TD
     D --> E{"⑤ 安全结果复用？<br/>（ tree_hash + commit_id ）"}
     E -->|命中| F["复用 risk_score + audit_details<br/>（ DB 记录 / 扫描缓存 ）"]
     E -->|未命中| G["新提交 Jenkins<br/>写 build_number → audit_details"]
-    F --> L["⑥ license 预检<br/>声明优先 → LICENSE 文件回退 → missing/unknown<br/>产出 license + license_compliant（失败留空）"]
+    F --> L["⑥ license 增量判定<br/>声明优先 → LICENSE 文件回退 → missing/unknown<br/>产出 license + license_compliant（失败留空）"]
     G --> L
     L --> H["⑦ 组装对象<br/>汇总 name/version/category/source/author/<br/>tree_hash/risk_score/license/content → Skill / SkillVersion"]
 ```
@@ -739,7 +738,7 @@ flowchart TD
 | ⑦ 组装 | ①~⑥ 的全部产物 | 汇总字段构造 `Skill` / `SkillVersion` 对象 | record → 返回调用方 `append` |
 
 ④ 分类、⑤ 安全与 ⑥ license 是三个相对独立的字段计算：彼此之间没有数据依赖，
-只是代码里顺序调用，最终都汇入 ⑦。license 预检失败不影响对象构建，也不会让
+只是代码里顺序调用，最终都汇入 ⑦。license 增量判定失败不影响对象构建，也不会让
 skill 跳过入库。
 
 安全结果复用实为三层（DB 记录 → 扫描级缓存 → 新提交 Jenkins），图中第 ⑤ 步的
@@ -779,10 +778,10 @@ source_author`）的兜底；②③ 是仓库层 `author` 的两级兜底，由
     不读取 `src-openeuler/<repo>`
   - 映射示例：`openeuler/PilotGo-plugin-llmops` → `atomgit.com_openeuler_PilotGo-plugin-llmops` → `sig_name`
 
-## 6.4 license 预检与字段写入
+## 6.4 license 增量判定与字段写入
 
-discover 在构建每个 record 时同步完成一次 license 预检，使新入库/内容变化的
-skill 立即拥有 `license` 与 `license_compliant`。预检**只标记，不删除、不跳过**
+discover 在构建每个 record 时同步完成一次 license 增量判定，使新入库/内容变化的
+skill 立即拥有 `license` 与 `license_compliant`。增量判定**只标记，不删除、不跳过**
 任何 skill；`license_compliant` 判为 `0` 时使 is_complete=false（从可见口径排除），
 `license` 仅作元数据记录。
 
@@ -811,7 +810,7 @@ skill 立即拥有 `license` 与 `license_compliant`。预检**只标记，不�
   父目录的开销；
 - `SkillScanner` 内按 `(skill_dir, 归一化声明)` 缓存判定结论，同一 skill 的
   latest 行、声明版本行与多个 tag 版本只判定一次；
-- `license_check.enabled=false` 或清单不可用时跳过预检：新增行两个字段为
+- `license_check.enabled=false` 或清单不可用时跳过增量判定：新增行两个字段为
   `NULL`，已有行保留数据库原值，等待下一轮扫描回填。
 
 ### 6.4.4 落库规则
@@ -821,14 +820,6 @@ skill 立即拥有 `license` 与 `license_compliant`。预检**只标记，不�
   覆盖这两列；未完成检查时保留数据库原值；
 - 两个字段必须成对写入，避免出现“新类型 + 旧结论”的错配；
 - 仓库不可读、git 物化失败等基础设施问题不写 `0`，留待下一轮重试。
-
-### 6.4.5 与全量复核、可见性限制的关系
-
-- license 独立的定时/全量重判任务已移除，字段写入现有两条路径：discover 扫描内的
-  预检，以及 remediation 的 license 全量重判（keyset 分页遍历全部行，覆盖写回三态）；
-- `license_compliant=0` 参与完备性判定（is_complete=false），从列表/搜索/统计
-  可见口径排除；`license` 仅作元数据记录，详情、版本列表、下载不因 license
-  结论拦截；
 
 # 7. Category 分类
 
@@ -1037,7 +1028,7 @@ discover 写入路径涉及三张关键表，字段约定如下，供 §10 仓�
    - 清空旧的 embedding 与 `last_indexed_at`
    - 保留 `download_count`
    - `risk_score` 写扫描实得值（内容变化重新触发审计，异步未回时为空，由收集器稍后回填，不复用旧分）。
-   - `license` / `license_compliant` 仅在本次预检得到确定结论时成对写入；未完成
+   - `license` / `license_compliant` 仅在本次增量判定得到确定结论时成对写入；未完成
      检查时保留数据库原值（见 §6.4.4）。
 
 **安全结果复用**（latest 与 tag 通用）发生在持久化之前：扫描器读取已有版本记录，

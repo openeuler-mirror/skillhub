@@ -148,7 +148,7 @@ class DiscoverScheduler:
         结束时汇总平均耗时与最慢的仓库，便于排查慢仓库。
         每轮结果（含每仓明细）写入 result_dir 下的 JSON 文件。
 
-        扫描仓库期间复用同一个 ``SkillManager``（内含 license 预检 checker），
+        扫描仓库期间复用同一个 ``SkillManager``（内含 license 增量判定 checker），
         在 ``finally`` 中统一 ``close``，确保本轮物化的临时 license 目录不会
         跨轮残留；单个仓库失败只计入 counters，不中断其余仓库。
         """
@@ -262,7 +262,7 @@ class DiscoverScheduler:
                     LOG_PREFIX, profile_count,
                 )
             finally:
-                # license 预检 checker 只在“扫描仓库”期间需要；一轮结束即释放
+                # license 增量判定 checker 只在“扫描仓库”期间需要；一轮结束即释放
                 # 本地 clone 物化出的临时目录，避免跨轮持有过期缓存/残留磁盘。
                 # close 内部已容错，不影响已提交的扫描结果。
                 await manager.close()

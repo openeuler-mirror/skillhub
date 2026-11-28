@@ -278,9 +278,9 @@ class LicenseRepoConfig(BaseModel):
 
 
 class LicenseCheckConfig(BaseModel):
-    """discover 扫描内的 license 预检配置。
+    """discover 扫描内的 license 增量判定配置。
 
-    预检在扫描新入库/内容变化的 skill 时执行，写回：
+    增量判定在扫描新入库/内容变化的 skill 时执行，写回：
     - ``license``：具体 license 类型（归一化 SPDX 表达式）；
     - ``license_compliant``：三态 1/0/NULL（失败保持原值）。
 
@@ -289,7 +289,7 @@ class LicenseCheckConfig(BaseModel):
     使 skill 从列表/搜索/统计口径隐藏；
     """
 
-    # 是否启用 license 预检；关闭后 discover 不写 license / license_compliant，
+    # 是否启用 license 增量判定；关闭后 discover 不写 license / license_compliant，
     # 两列均保留数据库已有值
     enabled: bool = True
     gate: LicenseGateConfig = Field(default_factory=LicenseGateConfig)
