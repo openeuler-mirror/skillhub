@@ -9,7 +9,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from pydantic import BaseModel
 from sqlalchemy import update
 
 from src.skills.config import (
@@ -30,6 +29,7 @@ from src.skills.skill_parser import (
     normalize_git_clone_url,
 )
 from src.skills.skill_scanner import SkillScanner
+from src.skills.schemas import SkillRepositoryRequest
 from src.skills.skill_id import build_skill_id, extract_owner_repo
 from src.skills.license.runtime import build_checker
 from src.core.config import get_settings
@@ -54,20 +54,6 @@ settings = get_settings()
 # - 拟删除数量超过绝对阈值或占比阈值时拒绝删除并要求人工确认。
 MAX_CATALOG_REMOVAL_COUNT = 10
 MAX_CATALOG_REMOVAL_RATIO = 0.5
-
-
-class SkillRepositoryRequest(BaseModel):
-    branch: str | None = None
-    url: str | None = None
-    platform: str | None = None
-    sig_name: str | None = None
-    # URL 方式贡献的单 Skill 收窄扫描（skills[].skill_url）：非空时只收录
-    # 这些 SKILL.md 相对路径；None 表示整仓扫描
-    skill_paths: list[str] | None = None
-    # 原文件方式贡献（local_skills）：相对路径 → author / platform 两个平行映射，
-    # 用于同一仓库（openEuler-skills catalog）内多个作者各自的 Skill 归属覆盖。
-    skill_authors: dict[str, str] | None = None
-    skill_platforms: dict[str, str] | None = None
 
 
 class SkillDiscoverStatus:

@@ -25,7 +25,8 @@ from src.skills.config import (
 )
 from src.skills import skill_manager
 from src.skills.openeuler_sig import _load_sig_mapping
-from src.skills.skill_manager import SkillManager, SkillRepositoryRequest
+from src.skills.schemas import SkillRepositoryRequest
+from src.skills.skill_manager import SkillManager
 from src.skills.skill_scanner import SkillScanner
 from src.skills.discover_requests import (
     PLATFORM_CHOICES,
@@ -3135,6 +3136,9 @@ class TestDeleteCleanup:
             side_effect=[
                 SimpleNamespace(all=lambda: [(skill_one,), (skill_two,)]),
                 SimpleNamespace(all=lambda: [(version_one,)]),
+                # 先删 skill_versions、再删 skills，最后删 skill_repos
+                SimpleNamespace(rowcount=1),
+                SimpleNamespace(rowcount=2),
                 SimpleNamespace(rowcount=1),
             ]
         )

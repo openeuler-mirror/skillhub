@@ -88,6 +88,7 @@ flowchart TD
 | `skillcrawler/main.py` | CLI 参数、模式路由、逐仓库循环、结果汇总 |
 | `src/skills/config.py` | openEuler-skills catalog 与仓库列表加载 |
 | `src/skills/skill_manager.py` | 仓库同步、状态、扫描与存储编排 |
+| `src/skills/schemas.py` | 跨入口数据契约（`SkillRepositoryRequest`），供 CLI / 调度器 / 请求构建器共用 |
 | `src/utils/git_operations.py` | clone、fetch、Tag 两阶段拉取、tree hash、blob 物化 |
 | `src/skills/skill_parser.py` | SKILL.md 查找、跳过规则、URL/ID 辅助逻辑 |
 | `src/skills/skill_scanner.py` | latest/Tag 扫描、分类、安全检测触发、license 判定 |

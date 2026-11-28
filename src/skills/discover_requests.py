@@ -21,7 +21,7 @@ from src.skills.config import (
     sync_openEuler_skills_repo,
     OPENEULER_SKILLS_URL,
 )
-from src.skills.skill_manager import SkillRepositoryRequest
+from src.skills.schemas import SkillRepositoryRequest
 from src.skills.skill_parser import normalize_git_clone_url, parse_skill_md_url
 
 logger = logging.getLogger(__name__)

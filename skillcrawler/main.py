@@ -22,7 +22,8 @@ from src.skills.popularity import (
     allocate_skill_downloads,
     estimate_repo_downloads,
 )
-from src.skills.skill_manager import SkillManager, SkillRepositoryRequest
+from src.skills.skill_manager import SkillManager
+from src.skills.schemas import SkillRepositoryRequest
 from src.core.config import get_settings
 from src.core.database import get_db_context
 from src.skills.discover_requests import (
@@ -739,7 +740,7 @@ async def _main() -> int:
             if args.action == "popularity":
                 return await _run_popularity(manager, args)
         finally:
-            # discover 可能构建了 license 预检 checker（本地 clone 物化缓存），
+            # discover 可能构建了 license 增量判定 checker（本地 clone 物化缓存），
             # 命令结束统一释放；其他 action 未构建时 close 为空操作。
             await manager.close()
     raise ValueError(f"Unsupported action: {args.action}")
