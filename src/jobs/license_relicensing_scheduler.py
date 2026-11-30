@@ -47,8 +47,32 @@ class LockBusyError(RuntimeError):
 
 
 @dataclass
+class TableStats:
+    """单张表（skills / skill_versions）的统计。"""
+
+    total: int = 0           # 扫描到的行数
+    checked: int = 0         # 成功写入三态的行数
+    compliant: int = 0       # 判定为合规（flag=1）的行数
+    non_compliant: int = 0   # 判定为不合规（flag=0）的行数
+    failed: int = 0          # 判定异常或 error（本轮未写库）的行数
+
+    def as_dict(self) -> dict[str, int]:
+        return {
+            "total": self.total,
+            "checked": self.checked,
+            "compliant": self.compliant,
+            "non_compliant": self.non_compliant,
+            "failed": self.failed,
+        }
+
+
+@dataclass
 class BackfillStats:
-    """一轮补 license 任务的统计。"""
+    """一轮补 license 任务的统计。
+
+    顶层字段是两张表的合计；``by_table`` 按表拆分，便于区分 latest 行
+    （skills）与各 tag 版本行（skill_versions）的判定结果。
+    """
 
     total: int = 0           # 扫描到的全部行数
     checked: int = 0         # 成功写入三态的行数
@@ -56,6 +80,19 @@ class BackfillStats:
     non_compliant: int = 0   # 判定为不合规（flag=0）的行数
     failed: int = 0          # 判定异常或 error（本轮未写库）的行数
     skipped: str | None = None  # 本轮跳过原因（锁被占用 / 开关关闭等）
+    by_table: dict[str, TableStats] = field(
+        default_factory=lambda: {name: TableStats() for name in _RECORD_TABLES}
+    )
+
+    def table(self, name: str) -> TableStats:
+        return self.by_table.setdefault(name, TableStats())
+
+    def add(self, name: str, **deltas: int) -> None:
+        """同时累加顶层合计与指定表的计数。"""
+        table_stats = self.table(name)
+        for key, delta in deltas.items():
+            setattr(self, key, getattr(self, key) + delta)
+            setattr(table_stats, key, getattr(table_stats, key) + delta)
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -65,6 +102,7 @@ class BackfillStats:
             "non_compliant": self.non_compliant,
             "failed": self.failed,
             "skipped": self.skipped,
+            "by_table": {name: stats.as_dict() for name, stats in self.by_table.items()},
         }
 
 
@@ -135,22 +173,22 @@ async def _judge_rows(
                 row.extra_metadata.get("license"),
             )
         except Exception:
-            stats.failed += 1
+            stats.add(row.table, failed=1)
             logger.exception("%s judge exception: skill_id=%s", LOG_PREFIX, row.skill_id)
             continue
         flag = verdict_to_flag(result.verdict.status)
         if flag is None:
             # error：准入清单 / 仓库文件树不可用，本轮不写，保留原值等下轮自愈。
-            stats.failed += 1
+            stats.add(row.table, failed=1)
             logger.info(
                 "%s unresolved: skill_id=%s repo_source=%s",
                 LOG_PREFIX, row.skill_id, result.repo_source,
             )
             continue
         if flag == 1:
-            stats.compliant += 1
+            stats.add(row.table, compliant=1)
         else:
-            stats.non_compliant += 1
+            stats.add(row.table, non_compliant=1)
         pairs.append((row.table, row.id, verdict_to_license(result.verdict), flag))
     return pairs
 
@@ -226,7 +264,7 @@ async def relicense_all(chunk_size: int = CHUNK_SIZE) -> BackfillStats:
                             break
                         # 无论判定结果如何都推进游标，避免反复读取同一批。
                         after_id = rows[-1].id
-                        stats.total += len(rows)
+                        stats.add(table, total=len(rows))
                         logger.info(
                             "%s chunk: table=%s rows=%d cursor=%s",
                             LOG_PREFIX, table, len(rows), after_id,
@@ -234,7 +272,7 @@ async def relicense_all(chunk_size: int = CHUNK_SIZE) -> BackfillStats:
 
                         pairs = await _judge_rows(rows, checker, stats)
                         if pairs:
-                            stats.checked += await _write_results(pairs)
+                            stats.add(table, checked=await _write_results(pairs))
 
                         if len(rows) < chunk_size:
                             break
@@ -246,6 +284,14 @@ async def relicense_all(chunk_size: int = CHUNK_SIZE) -> BackfillStats:
                 LOG_PREFIX, stats.total, stats.checked, stats.compliant,
                 stats.non_compliant, stats.failed,
             )
+            for name, table_stats in stats.by_table.items():
+                logger.info(
+                    "%s relicense table=%s total=%d checked=%d compliant=%d "
+                    "non_compliant=%d failed=%d",
+                    LOG_PREFIX, name, table_stats.total, table_stats.checked,
+                    table_stats.compliant, table_stats.non_compliant,
+                    table_stats.failed,
+                )
             return stats
         finally:
             await lock_session.execute(

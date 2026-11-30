@@ -185,7 +185,10 @@ remediation 结果文件）。
   （监听 remediation 首轮 + 每日窗口）不同，license 全量重判跟随 remediation
   每轮结束，因此每轮 discover 都触发一次重判。
 - 结果落盘：`save_discover_result_file(document, file_prefix="license-relicensing")`，
-  复写于 `logs/YYYYMMDD/license-relicensing-<ts>.json`，字段口径见
+  复写于 `logs/YYYYMMDD/license-relicensing-<ts>.json`。顶层 `total` /
+  `checked` / `compliant` / `non_compliant` / `failed` 为两张表合计，
+  `by_table.skills`（latest 行）与 `by_table.skill_versions`（各 tag 版本行）
+  按表拆分同一组字段，字段口径见
   [`license_relicensing_scheduler.py`](../../src/jobs/license_relicensing_scheduler.py) 的 `BackfillStats`。
 - 判定规则（声明/文件优先级、三态映射、可见性联动）见
   [`license-compliance-flag-design.md`](license-compliance-flag-design.md)。
