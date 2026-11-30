@@ -841,7 +841,7 @@ class SkillRepository:
         稍后回填），同步或缓存命中则为新分。不复用旧内容的评分，避免旧分与
         新内容（新 tree_hash）误绑定。
 
-        ``license`` / ``license_compliant`` 由 discover 扫描时的 license 预检
+        ``license`` / ``license_compliant`` 由 discover 扫描时的 license 判定
         维护，但 **只有本轮确实完成了检查时才写入**：``SkillScanner``
         会在记录上标记 ``_license_checked``，未完成检查（准入清单不可用、
         仓库不可读等）时保留数据库原值，避免把基础设施问题写成“无 license /

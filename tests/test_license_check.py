@@ -13,12 +13,12 @@
    物化 license 文件（``local_tree``），避免误判为 missing。
 6. **缓存新鲜度**：无 marker 的半成品远程缓存不被视为新鲜，避免把拉取
    中断的目录误判为 missing。
-7. **discover 预检**：返回 license 类型/三态并按目录与声明复用结论；
-   预检异常不写值、不缓存失败结果。
+7. **discover 增量判定**：返回 license 类型/三态并按目录与声明复用结论；
+   增量判定异常不写值、不缓存失败结果。
 
 license 定时任务已移除，相关调度/落库/可见性用例不再保留。
 
-这些用例不依赖真实数据库与网络：判定用本地临时目录，预检用
+这些用例不依赖真实数据库与网络：判定用本地临时目录，增量判定用
 ``SimpleNamespace`` 桩对象。
 """
 
@@ -419,7 +419,7 @@ def test_check_local_rejects_skill_dir_outside_repo(tmp_path, bad_dir):
 
 @pytest.mark.asyncio
 async def test_discover_precheck_returns_license_and_reuses_cache(tmp_path):
-    """discover 预检：返回 license 类型/三态，并按 (目录, 声明) 复用结论。"""
+    """discover 增量判定：返回 license 类型/三态，并按 (目录, 声明) 复用结论。"""
 
     class FakeChecker:
         def __init__(self):
@@ -459,7 +459,7 @@ async def test_discover_precheck_returns_license_and_reuses_cache(tmp_path):
 
 @pytest.mark.asyncio
 async def test_discover_precheck_failure_keeps_fields_null(tmp_path):
-    """预检异常不写入结论（等待下一轮重试），不缓存失败结果。"""
+    """增量判定异常不写入结论（等待下一轮重试），不缓存失败结果。"""
 
     class BoomChecker:
         def __init__(self):

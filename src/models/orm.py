@@ -93,10 +93,10 @@ class Skill(Base):
     content: Mapped[str | None] = mapped_column(Text, nullable=True)
     risk_score: Mapped[int | None] = mapped_column(Integer, nullable=True)
     # license 类型：归一化后的 SPDX 表达式（如 ``MIT`` / ``MIT AND Apache-2.0``）。
-    # 由 discover 扫描内的 license 预检维护；
+    # 由 discover 扫描内的 license 判定维护；
     # NULL 表示尚未检查，或检查后无法识别出具体 license（如 missing）。
     license: Mapped[str | None] = mapped_column(Text, nullable=True)
-    # license 合规三态（由 discover 预检维护）：
+    # license 合规三态（由 license 判定维护）：
     #   1    = 已检查且满足 license 要求
     #   0    = 已检查但不满足
     #   NULL = 尚未检查或检查失败（等待下一轮扫描回填）
@@ -155,7 +155,7 @@ class SkillVersion(Base):
     # license 类型：归一化后的 SPDX 表达式（如 ``MIT`` / ``MIT AND Apache-2.0``）。
     # 与 skills 表保持一致，便于版本列表直接展示该版本实际使用的 license。
     license: Mapped[str | None] = mapped_column(Text, nullable=True)
-    # license 合规三态（由 discover 预检维护）：
+    # license 合规三态（由 license 判定维护）：
     #   1    = 已检查且满足 license 要求
     #   0    = 已检查但不满足
     #   NULL = 尚未检查或检查失败（等待下一轮扫描回填）

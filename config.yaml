@@ -106,10 +106,11 @@ discover_scheduler:
 # license 合规标记：skills/skill_versions 的 license + license_compliant
 # - license：具体 license 类型（归一化 SPDX 表达式，如 MIT / MIT AND Apache-2.0）
 # - license_compliant：1=已检查且合规，0=已检查不合规，NULL=未检查
-# discover 扫描新入库/内容变化的 skill 时同步做一次预检并写入两个字段，
+# discover 扫描新入库/内容变化的 skill 时同步做一次增量判定并写入两个字段，
 # 不删除任何 skill。license 仅作元数据记录；license_compliant 为三态标记，
 # 其中 0（不合规）通过 is_complete 联动使该 skill 从列表/搜索/统计口径隐藏；
-# 全量复核与更完整的可见性限制策略后续由其他开发者统一规划实现。
+# 存量与内容未变行的全量重判由 license_relicensing 调度器在 remediation
+# 每轮结束后执行。
 # 环境变量覆盖示例：LICENSE_CHECK__ENABLED=true
 license_check:
   enabled: true

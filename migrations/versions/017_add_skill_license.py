@@ -24,7 +24,7 @@
 --------
 迁移完成后存量行全部为 NULL。随后：
 
-- discover 在扫描新入库/内容变化的 skill 时做一次 license 预检并写入；
+- discover 在扫描新入库/内容变化的 skill 时做一次 license 增量判定并写入；
 - 两个字段仅作为元数据记录，不参与可见性过滤。
 
 由于上游 016 的 ``is_complete`` 回填曾把 license 合规纳入可见口径，本迁移

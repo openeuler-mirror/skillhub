@@ -5,7 +5,7 @@
 
 - Skillspector 采集器（security.enable_audit 时）
 - 一次性迁移 (run_migration)
-- discover 定时调度器（含首轮扫描与扫描内的 license 预检）
+- discover 定时调度器（含首轮扫描与扫描内的 license 增量判定）
 - remediation 补齐调度器（discover 每轮结束后触发，跟随 discover 开关）
 - license 全量重判调度器（remediation 每轮结束后触发，跟随 license_relicensing 开关）
 - LLM 审核调度器（构造注入 remediation 首轮完成信号，循环内自行等待）

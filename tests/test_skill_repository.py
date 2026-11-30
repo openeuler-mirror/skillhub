@@ -25,7 +25,8 @@ from src.skills.config import (
 )
 from src.skills import skill_manager
 from src.skills.openeuler_sig import _load_sig_mapping
-from src.skills.skill_manager import SkillManager, SkillRepositoryRequest
+from src.skills.schemas import SkillRepositoryRequest
+from src.skills.skill_manager import SkillManager
 from src.skills.skill_scanner import SkillScanner
 from src.skills.discover_requests import (
     PLATFORM_CHOICES,
@@ -181,14 +182,14 @@ class TestSkillRepositoryUnit:
         assert compiled.params["download_count"] == 12
         # 内容变化时写扫描实得分：新 tree_hash 对应新内容，不复用旧审计分
         assert compiled.params["risk_score"] == 10
-        # 本轮未完成 license 预检（没有 _license_checked 标记）时，UPDATE
+        # 本轮未完成 license 增量判定（没有 _license_checked 标记）时，UPDATE
         # 不触碰 license 两列，保留数据库已有结论。
         assert "license_compliant" not in str(compiled)
         session.add.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_store_skills_updates_license_when_precheck_succeeded(self):
-        """discover 预检得到确定结论时，license 两列随内容更新一起落库。"""
+        """discover 增量判定得到确定结论时，license 两列随内容更新一起落库。"""
         repo_id = uuid.uuid4()
         skill_id = "github:acme/example/example-skill"
         existing = SimpleNamespace(
@@ -224,7 +225,7 @@ class TestSkillRepositoryUnit:
             license_compliant=1,
             rating=None,
         )
-        # SkillScanner 在预检成功时设置的标记
+        # SkillScanner 在增量判定成功时设置的标记
         setattr(scanned, "_license_checked", True)
 
         existing_result = MagicMock()
@@ -3135,6 +3136,9 @@ class TestDeleteCleanup:
             side_effect=[
                 SimpleNamespace(all=lambda: [(skill_one,), (skill_two,)]),
                 SimpleNamespace(all=lambda: [(version_one,)]),
+                # 先删 skill_versions、再删 skills，最后删 skill_repos
+                SimpleNamespace(rowcount=1),
+                SimpleNamespace(rowcount=2),
                 SimpleNamespace(rowcount=1),
             ]
         )

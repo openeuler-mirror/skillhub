@@ -3,14 +3,8 @@
 ## 一、背景与范围
 
 平台需要对外分发第三方仓库中的 Skill，需要记录每个 Skill 实际使用的
-license 类型与合规结论。早期方案在入库阶段直接删除 license 不合规的 Skill，
-存在两个问题：
-
-1. **不可追溯**：删除后无法统计、无法向作者反馈、无法复检；
-2. **判定成本耦合入库**：每轮都要读取仓库 license 文件，准入清单更新后存量
-   数据不会重新判定。
-
-本方案改为**只标记、不删除**，在 `skills` / `skill_versions` 上维护两个字段：
+license 类型与合规结论。
+本方案**只标记、不删除**，在 `skills` / `skill_versions` 上维护两个字段：
 
 - `license`：本次判定得到的**具体 license 类型**（归一化 SPDX 表达式）；
 - `license_compliant`：三态合规结论（`1` / `0` / `NULL`）。
@@ -33,29 +27,38 @@ license 类型与合规结论。早期方案在入库阶段直接删除 license 
 ```mermaid
 flowchart LR
     subgraph discover["discover（CLI / 定时）"]
-        D1[扫描仓库 / 解析 SKILL.md] --> D2["license 预检<br/>license + license_compliant"]
+        D1[扫描仓库 / 解析 SKILL.md] --> D2["license 增量判定<br/>license + license_compliant"]
         D2 --> D3[入库 skills / skill_versions<br/>仅确定结论时写两个字段]
     end
 
-    subgraph api["API"]
-        A1[列表 / 搜索 / 统计] --> A2["license_compliant=0 判为不完备<br/>经 is_complete 从可见口径排除"]
-        A3[详情 / 版本列表 / 下载] --> A4[不做 license 拦截]
-        A5[响应字段] --> A6["透出 license + license_compliant"]
+    subgraph worker["worker 全量重判"]
+        W1["remediation 每轮结束<br/>round_done"] --> W2["LicenseRelicensingScheduler<br/>relicense_all 全量遍历"]
+        W2 --> W3["按 id 覆盖写回<br/>license + license_compliant"]
     end
 
     D3 --> DB[(skills /<br/>skill_versions)]
-    DB --> A1
-    DB --> A3
-    DB --> A5
+    DB -.->|"虚线：读取全量行"| W2
+    W3 -->|"实线：覆盖写回"| DB
+    DB --> A1["列表 / 搜索 / 统计<br/>license_compliant=0 判为不完备<br/>经 is_complete 从可见口径排除"]
 ```
 
-关键边界：
+图中 `DB` 与全量重判之间的两条边是**读写关系**，不是流程回流：
+虚线表示重判以 `skills` / `skill_versions` 现存全部行为输入（keyset 分页读），
+实线表示判定完成后写回同一批行。因此它与 discover 共用同一张表，只是数据
+来源不同（增量 record vs 表中全量行）。
 
-- discover **会 import** license 判定模块：每轮惰性构建一个 `LicenseChecker`，
-  对本次构建的 record 做预检，只写 `license` / `license_compliant`；不跳过、
-  不删除任何 skill。
-- API 列表/搜索/统计按 `is_complete` 过滤：`license_compliant=0` 判为不完备，
-  与必填字段缺失同等排除；详情、版本列表、下载不因 license 结论拦截。
+关键边界：
+- **增量判定（discover 扫描时）**：discover **会 import** license 判定模块，每轮
+  惰性构建一个 `LicenseChecker`，对本次新增/内容变化的 record 做判定，只写
+  `license` / `license_compliant`；不跳过、不删除任何 skill。
+- **全量（worker 重判）**：remediation 每轮结束后由 `LicenseRelicensingScheduler`
+  触发 `relicense_all`，keyset 分页遍历两张表全部行重新判定并覆盖写回，使历史
+  结论随最新准入清单刷新；`error` 本轮不写、保留原值等下轮自愈；判定期间不占
+  DB 连接，`pg_advisory_lock` 与其它补齐任务互斥（锁占用则跳过本轮）；开关
+  `license_relicensing.enabled` 默认开启。
+- **可见性**：API 列表/搜索/统计按 `is_complete` 过滤，`license_compliant=0`
+  判为不完备，与必填字段缺失同等排除；详情、版本列表、下载不因 license 结论
+  拦截，响应中照常透出 `license` / `license_compliant`（见 §6.2）。
 
 ---
 
@@ -75,7 +78,7 @@ ALTER TABLE skills          ADD CONSTRAINT ck_skills_license_compliant
 ALTER TABLE skill_versions  ADD CONSTRAINT ck_skill_versions_license_compliant
     CHECK (license_compliant IN (0, 1));
 
--- 016：具体 license 类型（归一化 SPDX 表达式）
+-- 017：具体 license 类型（归一化 SPDX 表达式）
 ALTER TABLE skills          ADD COLUMN IF NOT EXISTS license TEXT NULL;
 ALTER TABLE skill_versions  ADD COLUMN IF NOT EXISTS license TEXT NULL;
 ```
@@ -96,7 +99,7 @@ ALTER TABLE skill_versions  ADD COLUMN IF NOT EXISTS license TEXT NULL;
 `verdict_to_license(verdict)` 与 `verdict_to_flag(verdict.status)` 共用同一个
 `LicenseVerdict`，避免出现“类型是 A、结论按 B 算”的错配。
 
-### 3.3 三态语义
+### 3.3 `license_compliant `三态语义
 
 | 取值 | 含义 | 产生条件 |
 |------|------|----------|
@@ -112,7 +115,7 @@ ALTER TABLE skill_versions  ADD COLUMN IF NOT EXISTS license TEXT NULL;
 **为什么 `license_compliant` 用 `SMALLINT NULL` 而不是 `BOOLEAN`**
 
 `BOOLEAN` 只有两态，无法表达「未检查」。若用 `BOOLEAN NOT NULL DEFAULT false`，
-则所有新入库数据在预检之前都会被误判为不合规。
+则所有新入库数据在增量判定之前都会被误判为不合规。
 
 **为什么 `license` 用 `TEXT` 而不是 `VARCHAR(n)`**
 
@@ -135,17 +138,6 @@ SQL 的 CHECK 约束对 NULL 求值为 UNKNOWN，视为通过。因此该约束�
 当前两个字段只用于展示与排查，不参与任何过滤或排序，无需索引。若后续引入
 可见性过滤，应结合实际执行计划评估是否加索引。
 
-### 3.5 迁移与回滚
-
-- 015：`015_add_license_compliant`，`down_revision = 014_add_skill_embedding_hnsw`；
-- 016：`016_add_skill_visibility`，`down_revision = 015_add_license_compliant`
-  （is_complete / is_soft_deleted 可见性字段，本方案不展开）；
-- 017：`017_add_skill_license`，`down_revision = 016_add_skill_visibility`；
-- 两个迁移都使用 `IF NOT EXISTS` / `IF EXISTS`，重复执行安全；
-- downgrade 先删约束/列，016 只删 `license` 列；
-- 迁移**不回填**：存量数据保持 NULL，由后续 discover 扫描写入。迁移本身不依赖
-  网络与仓库文件树，可在任意环境安全执行。
-
 ---
 
 ## 四、判定规则
@@ -159,31 +151,50 @@ SQL 的 CHECK 约束对 NULL 求值为 UNKNOWN，视为通过。因此该约束�
 
 ```mermaid
 flowchart TD
-    A[读取 SKILL.md frontmatter license 声明] --> B{声明存在且可解析?}
-    B -->|是| C[按声明表达式求值]
-    C --> D{与 LICENSE 文件识别结果冲突?}
-    D -->|是| E[按声明结论 + reasons 记录冲突]
-    D -->|否| F[按声明结论]
-    B -->|否，且 prefer_file=true| G[识别仓库/LICENSE 文件]
-    B -->|否，且 prefer_file=false| H[missing]
+    A[读取 SKILL.md frontmatter license 声明] --> B{存在声明?}
+    B -->|否| G[识别 SKILL 目录向上首层的 LICENSE 文件]
+    B -->|是| P{"至少一个 identifier<br/>能在准入清单解析?"}
+    P -->|是| C["按声明表达式求值<br/>与文件冲突只追加 reasons，不改结论"]
+    P -->|否| Q{"多 token 描述性占位<br/>且检测到 license 文件<br/>且 prefer_file=true?"}
+    Q -->|是，回退文件| G
+    Q -->|否| R["仍按声明表达式求值<br/>未收录 token → unknown → 写 0"]
     G --> I{识别结果}
-    I -->|单个/多个可识别| J[按 AND 保守合并]
-    I -->|无文件| H
-    I -->|有文件但无法识别| K[unknown]
+    I -->|"有文件且可识别<br/>（单个或多个）"| J[按 AND 保守合并后求值]
+    I -->|"有文件但识别不出"| K[unknown]
+    I -->|"无任何 license 文件"| H[missing]
+    C --> V[allowed / restricted / black / unknown]
+    R --> V
+    J --> V
 ```
 
 **声明优先**的具体含义：
 
-- SKILL.md 的 `license` 字段是可解析的 license 表达式（如 `MIT`、
-  `Apache-2.0 OR MIT`）时，**只**按声明判定；
+- 声明中至少有一个 identifier 能在准入清单中解析（如 `MIT`、
+  `Apache-2.0 OR MIT`）时，**只**按声明判定；完全无法解析的表达式
+  （含语法错误）才进入回退判断；
 - LICENSE 文件内容不同**不会推翻**声明结论，只会在 `reasons` 中追加
   `declared=... but LICENSE file looks like ...`，用于人工复核；
-- 声明是描述性占位（如 `Complete terms in LICENSE.txt`）、声明缺失或无法
-  解析，且存在可识别的 LICENSE 文件时，才回退到文件；
-- 单 token 但清单未收录的写法（如 `SSPL`）**不回退**到文件，避免受限/
-  黑名单许可被 LICENSE 文件静默放行；
+- 只有在「声明是描述性占位（多 token，如 `Complete terms in LICENSE.txt`）
+  且检测到 license 文件且 `prefer_file=true`（默认）」，或无声明时，才改用
+  LICENSE 文件判定；
+- 其余无法解析的声明（尤其是单 token 未收录写法，如 `SSPL`）**不回退**到文件，
+  仍按声明表达式求值（通常 `unknown` → 写 `0`），避免受限/黑名单许可被
+  LICENSE 文件静默放行；
+- `missing` 仅在「无声明且向上首层找不到任何 license 文件」时产生；
 - 声明为 `restricted` 但文件为 `permissive` 时，结论仍是 `0`——不再有
   「文件 rescue」分支。
+
+**名词说明**
+
+| 名词 | 含义 |
+|------|------|
+| **token（词元）** | SKILL.md 声明按 SPDX 语法切分后的最小单元。切分规则见 `gate_engine._TOKEN_RE`：`(`、`)`、`AND`、`OR`、`WITH` 各算一个，其余连续非空白串各算一个。`MIT` 是 1 个 token；`Apache-2.0 OR MIT` 是 4 个；`Complete terms in LICENSE.txt` 是 5 个。 |
+| **多 token 描述性占位** | 声明切分后 token 数 > 1，本质是一句说明而非许可标识符（如 `See LICENSE`、`Complete terms in LICENSE.txt`）。这类声明**自身不携带判定信息**，才允许回退到 LICENSE 文件。 |
+| **`prefer_file`** | license 配置项（`license.prefer_file`，默认 `true`，见 `src/core/config.py`）。语义：当声明是上述描述性占位、无法解析时，**是否允许改用仓库 LICENSE 文件来判定**。它不影响「可解析声明优先」；设为 `false` 时，描述性占位声明也按原表达式求值（→ `unknown` → 写 `0`），完全不看文件。 |
+
+为什么回退要求「多 token」：像 `SSPL` 这种单 token、清单未收录的写法，如果允许
+回退文件，就可能被仓库里一个 permissive 的 LICENSE 文件"洗白"成合规。只有
+明显是句子而非许可名的声明，才认定它不携带判定信息，交由文件判断。
 
 **LICENSE 文件的识别范围**（`LicenseScanner._license_files_in`，与
 `scanner._is_license_path` 的物化规则保持一致）：
@@ -213,7 +224,6 @@ flowchart TD
 | `missing` | 既无声明也无 LICENSE 文件 | `0` |
 | `unknown` | 清单未收录 / 无法识别 / 表达式非法 | `0` |
 | `error` | 仓库不可读、git 超时、路径越界、扫描异常等 | `None`（不写库） |
-| `conflict` | 历史常量，已不再作为终态返回 | — |
 
 `license` 由同一文件中的 `verdict_to_license(verdict)` 提取，规则见 3.2；
 `error` 同样返回 `None`，调用方跳过两列，不覆盖数据库原值。
@@ -227,17 +237,8 @@ flowchart TD
 | `0` | 保持 `0` | 字段值不变 |
 | `NULL` | 保持 `NULL` | 字段值不变 |
 
-### 4.3 `conflict` 说明
 
-旧门禁把「声明与文件不一致」作为 `conflict` 终态（warning 放行），需要
-人工介入。本方案明确以 SKILL.md 声明为准，因此：
-
-- `STATUS_CONFLICT` 常量保留（兼容上游代码与日志检索），但 `scan()` 不再
-  返回该状态；
-- 冲突信息追加到 `LicenseVerdict.reasons`，随日志输出；
-- 结论按声明计算（`allowed` 即写 1，`restricted` 即写 0）。
-
-### 4.4 仓库文件树来源
+### 4.3 仓库文件树来源
 
 `LicenseChecker._resolve_repo_root` 按优先级准备文件树：
 
@@ -286,7 +287,7 @@ flowchart TD
 > 同 HEAD 的旧缓存不会自动重建，需要清理 `<remote_cache_root>/_local`
 > 后再扫描，否则会继续沿用旧的、不完整的文件树。
 
-### 4.5 目录级 LICENSE 缓存
+### 4.4 目录级 LICENSE 缓存
 
 `LicenseScanner._license_files_in` 以 `(repo_root, directory)` 为键缓存
 目录下的 license 文件列表（含空结果），生命周期与 checker 实例一致
@@ -308,9 +309,11 @@ flowchart TD
 
 ---
 
-## 五、discover 扫描内的 license 预检
+## 五、discover 扫描内的 license 增量判定
 
 实现位置：`src/skills/skill_scanner.py` / `src/skills/skill_manager.py`。
+日志前缀沿用代码中的 `license pre-check`（见 `skill_scanner.py`），本文统一称
+「增量判定」，与 worker 侧的「全量重判」相对。
 
 ### 5.1 checker 生命周期
 
@@ -334,7 +337,7 @@ flowchart TD
 
 ### 5.3 落库规则
 
-- **新增记录**：直接带上本次预检的 `license` / `license_compliant` 插入；
+- **新增记录**：直接带上本次增量判定的 `license` / `license_compliant` 插入；
 - **内容变化更新**：只有本轮确实完成检查（record 带 `_license_checked=True`）
   才覆盖这两列；未完成检查时保留数据库原值；
 - **内容未变的存量行**：整行字段不更新，`license` / `license_compliant`
@@ -342,7 +345,7 @@ flowchart TD
 - **范围边界**：本方案只覆盖 discover 增量（新入库、内容变化）；存量记录的
   全量重判由 remediation 每轮结束后的 `LicenseRelicensingScheduler` 负责；
 - **仓库级前置判断**：仓库 HEAD 与 `skill_repos.repository_commit_id` 相同
-  时整仓跳过，不会触发预检（既有扫描行为）；
+  时整仓跳过，不会触发增量判定（既有扫描行为）；
 - 两个字段必须成对写入，避免出现“新类型 + 旧结论”的错配；
 - 仓库不可读、git 物化失败、物化缓存目录被删等基础设施问题不写 `0`，
   等待下一轮扫描重试；
@@ -350,7 +353,7 @@ flowchart TD
 
 ### 5.4 与扫描的时序关系
 
-预检发生在 record 组装阶段（分类与安全检测之后、落库之前），单条失败只记录
+增量判定发生在 record 组装阶段（分类与安全检测之后、落库之前），单条失败只记录
 日志并跳过字段写入，不中断仓库扫描。质检结果不参与 discover 的跳过/删除
 判定，仓库扫描的增删逻辑与 license 无关。
 
@@ -386,7 +389,7 @@ flowchart TD
 
 ```yaml
 license_check:
-  enabled: true                # 关闭后 discover 不做预检，两列保留数据库原值
+  enabled: true                # 关闭后 discover 不做增量判定，两列保留数据库原值
   gate:
     access_list_url: "https://api.atomgit.com/api/v5/repos/openeuler/compliance/raw/doc/rule/Licenses_Access_List.yaml?ref=master"
     access_list_cache: ""      # 空则 <storage.local_path>/license/Licenses_Access_List.yaml
@@ -422,18 +425,18 @@ license_relicensing:
 
 ## 八、性能评估
 
-### 8.1 discover 预检实测
+### 8.1 discover 增量判定实测
 
 用测试环境备份数据构造 506 个伪仓库 / 9,265 个 skill / 9,265 个版本行，
 本地 PostgreSQL 16 实测：
 
 | 场景 | 实测 |
 |------|------|
-| discover 预检 9,265 个 skill | **3.7 s** |
+| discover 增量判定 9,265 个 skill | **3.7 s** |
 | `--no-checkout` 物化（300 skill、5 个 license 文件） | 首轮 0.28 s，次轮复用 `_local` 缓存 0.21 s |
 | 目录级缓存 | 2000 次判定从约 27 s 降至约 0.5 s |
 
-预检耗时主要取决于唯一 skill 目录数、license 文件数量与目录深度；本地 clone
+增量判定耗时主要取决于唯一 skill 目录数、license 文件数量与目录深度；本地 clone
 已由 discover 维护时通常无需远端拉取。
 
 ### 8.2 主要风险
@@ -458,7 +461,7 @@ license_relicensing:
 
 1. 执行迁移（Alembic 自动或手动 `alembic upgrade head`）；
 2. 确认 `license_check.enabled=true` 且准入清单地址可访问；
-3. 启动 worker / 触发一轮 discover：新入库与内容变化的 skill 会带上预检结果；
+3. 启动 worker / 触发一轮 discover：新入库与内容变化的 skill 会带上增量判定结果；
 4. 抽查 `license` / `license_compliant` 两列；
 5. 存量未变动的 skill 会在 remediation 每轮结束后的 license 全量重判中补齐。
 
@@ -490,11 +493,11 @@ LIMIT 50;
 
 | 现象 | 可能原因 | 处理 |
 |------|----------|------|
-| 大量 `license_compliant IS NULL` | 存量记录未参与扫描，或预检持续失败 | 先检查准入清单与仓库可访问性；下一轮 license 全量重判会覆盖 |
+| 大量 `license_compliant IS NULL` | 存量记录未参与扫描，或增量判定持续失败 | 先检查准入清单与仓库可访问性；下一轮 license 全量重判会覆盖 |
 | discover 日志出现「仓库文件树不可用」 | 本地 clone 缺失、远端拉取失败，或 `_local` 物化缓存目录已被删除 | 检查仓库可访问性、token、`git_timeout`；清理该仓库 `_local` 缓存后重扫。该分支不会写 0 |
-| 存量 `0` 一直不被修正 | 仓库 HEAD 未变时整仓跳过 discover 预检 | 由 remediation 之后的 license 全量重判覆盖 |
+| 存量 `0` 一直不被修正 | 仓库 HEAD 未变时整仓跳过 discover 增量判定 | 由 remediation 之后的 license 全量重判覆盖 |
 | 全部新记录为 0 | 声明表达式非法 / 清单格式变化 | 查看 `reasons`，确认清单版本 |
-| 新入库 skill 的 `license` 为空 | 预检时准入清单不可用 / checker 初始化失败 | 查 discover 日志 `license pre-check`；下一轮扫描会重试 |
+| 新入库 skill 的 `license` 为空 | 增量判定时准入清单不可用 / checker 初始化失败 | 查 discover 日志 `license pre-check`；下一轮扫描会重试 |
 | `license` 与 `license_compliant` 不一致 | 两列必须成对写入；出现不一致通常是手工改库或旧数据 | 用 9.2 的异常 SQL 排查 |
 | 磁盘持续增长 | 远程/`_local` 缓存无自动回收 | 人工清理 `license-repos` 下过期目录，或等待后续回收能力 |
 
@@ -512,7 +515,7 @@ LIMIT 50;
 | 声明受限 | 声明 GPL + MIT 文件 → restricted（0），文件不能 rescue |
 | 缺失/未知 | 无声明无文件 → missing；有文件无法识别 → unknown |
 | 目录缓存 | 同一父目录只 listing 一次 |
-| discover 预检 | 返回 `(license, flag, checked)`；按 `(skill_dir, 声明)` 复用；异常不缓存、返回全 None |
+| discover 增量判定 | 返回 `(license, flag, checked)`；按 `(skill_dir, 声明)` 复用；异常不缓存、返回全 None |
 | 路径边界 | `..` / 绝对路径越出仓库根 → error（不读仓库外 LICENSE） |
 | 目录变体 | `License/LICENSE`、`License/Project License` 可识别；`License/` 下 NOTICE 不识别；非全大写 `LICENSES/` 不整体收录（避免第三方许可影响判定）；指向仓库外的符号链接目录忽略 |
 | 仓库根缺失 | 物化缓存目录被删除 → error（不写 0），不会误判为 missing |
@@ -522,8 +525,8 @@ LIMIT 50;
 
 其他相关回归：
 
-- `tests/test_skill_repository.py`：discover 预检成功时 UPDATE 成对写入
-  `license` / `license_compliant`；未完成预检时不触碰两列；
+- `tests/test_skill_repository.py`：discover 增量判定成功时 UPDATE 成对写入
+  `license` / `license_compliant`；未完成增量判定时不触碰两列；
 - `tests/test_worker.py`：LLM 审核在 discover 首轮完成后启动；启动失败被隔离；
   审核关闭时不等待首轮；
 - `tests/test_discover_scheduler.py`：单轮扫描异常仍置位 `first_round_done`；

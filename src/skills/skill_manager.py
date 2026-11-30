@@ -9,7 +9,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from pydantic import BaseModel
 from sqlalchemy import update
 
 from src.skills.config import (
@@ -30,6 +29,7 @@ from src.skills.skill_parser import (
     normalize_git_clone_url,
 )
 from src.skills.skill_scanner import SkillScanner
+from src.skills.schemas import SkillRepositoryRequest
 from src.skills.skill_id import build_skill_id, extract_owner_repo
 from src.skills.license.runtime import build_checker
 from src.core.config import get_settings
@@ -54,20 +54,6 @@ settings = get_settings()
 # - 拟删除数量超过绝对阈值或占比阈值时拒绝删除并要求人工确认。
 MAX_CATALOG_REMOVAL_COUNT = 10
 MAX_CATALOG_REMOVAL_RATIO = 0.5
-
-
-class SkillRepositoryRequest(BaseModel):
-    branch: str | None = None
-    url: str | None = None
-    platform: str | None = None
-    sig_name: str | None = None
-    # URL 方式贡献的单 Skill 收窄扫描（skills[].skill_url）：非空时只收录
-    # 这些 SKILL.md 相对路径；None 表示整仓扫描
-    skill_paths: list[str] | None = None
-    # 原文件方式贡献（local_skills）：相对路径 → author / platform 两个平行映射，
-    # 用于同一仓库（openEuler-skills catalog）内多个作者各自的 Skill 归属覆盖。
-    skill_authors: dict[str, str] | None = None
-    skill_platforms: dict[str, str] | None = None
 
 
 class SkillDiscoverStatus:
@@ -96,13 +82,13 @@ class SkillManager:
         init=False,
         repr=False,
     )
-    # license 预检 checker：同一轮 discover 内复用（目录缓存/本地 clone 物化
+    # license 增量判定 checker：同一轮 discover 内复用（目录缓存/本地 clone 物化
     # 缓存跨仓库共享）；由 _ensure_license_checker 惰性构建，close() 释放。
     _license_checker: LicenseChecker | None = field(
         default=None, init=False, repr=False
     )
     # 是否已经尝试过初始化（无论成功与否）：避免每个仓库都重复拉取准入
-    # 清单；初始化失败也置 True，本轮统一跳过预检，等下一轮扫描回填。
+    # 清单；初始化失败也置 True，本轮统一跳过增量判定，等下一轮扫描回填。
     _license_checker_ready: bool = field(default=False, init=False, repr=False)
 
     def __post_init__(self) -> None:
@@ -154,12 +140,12 @@ class SkillManager:
           缓存，跨仓库/跨 skill 复用可以显著降低大仓库的重复 I/O。
         - **失败降级**：清单不可用（网络抖动）时返回 None，扫描照常入库，
           license 字段保持 NULL，等待下一轮扫描回填；不能让 license
-          预检失败阻断 discover 主流程。
+          增量判定失败阻断 discover 主流程。
         """
         if self._license_checker_ready:
             return self._license_checker
         # license_check.enabled=false 表示关闭 license 能力：discover 不做
-        # 预检，也不加载准入清单（避免产生网络请求）。
+        # 增量判定，也不加载准入清单（避免产生网络请求）。
         if not settings.license_check.enabled:
             self._license_checker_ready = True
             self._license_checker = None
@@ -367,7 +353,7 @@ class SkillManager:
     ) -> SkillRepoModel:
         author = author or self._resolve_skill_author(repo.platform, repo_name)
         # 本轮 discover 第一次扫描仓库前构建/复用 license checker；不可用时
-        # 返回 None，SkillScanner 自动跳过预检（字段留空，等待下一轮扫描回填）。
+        # 返回 None，SkillScanner 自动跳过增量判定（字段留空，等待下一轮扫描回填）。
         self._scanner.license_checker = await self._ensure_license_checker()
         latest_skills, tagged_skills, repository_commit_id = await self._discover_skills(
             repo,

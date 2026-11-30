@@ -1,8 +1,8 @@
 """Skill scanning logic: version scan, current state scan, and record building.
 
 扫描阶段除元数据、分类与安全审计外，还在 ``license_checker`` 可用时做一次
-license 预检，把 ``license`` / ``license_compliant`` 随记录一起交给仓储层；
-checker 不可用时跳过预检，字段保持原值，等待下一轮扫描回填。
+license 增量判定，把 ``license`` / ``license_compliant`` 随记录一起交给仓储层；
+checker 不可用时跳过增量判定，字段保持原值，等待下一轮扫描回填。
 """
 
 from __future__ import annotations
@@ -60,7 +60,7 @@ class SkillScanner:
     """Scans repositories for skills and builds skill records.
 
     职责：从本地 clone 读取 SKILL.md，组装 ``Skill`` / ``SkillVersion`` 记录，
-    并完成分类、安全审计与 license 预检。license 预检只是“让新数据立即可用”
+    并完成分类、安全审计与 license 增量判定。license 增量判定只是“让新数据立即可用”
     的加速路径，不负责全量复核，也不删除任何 skill。
     """
 
@@ -78,8 +78,8 @@ class SkillScanner:
         self.category_classifier = category_classifier
         self.security_detector = security_detector
         self.security_async_mode = security_async_mode
-        # license 预检 checker：由 SkillManager 在一轮 discover 内复用。
-        # - 为 None（清单不可用 / license_check 关闭 / 测试）时跳过预检，
+        # license 增量判定 checker：由 SkillManager 在一轮 discover 内复用。
+        # - 为 None（清单不可用 / license_check 关闭 / 测试）时跳过增量判定，
         #   两个 license 字段保持原值，等待下一轮扫描回填；
         # - 同一 round 内复用可共享目录级 LICENSE 缓存和本地 clone 物化缓存。
         self.license_checker = license_checker
@@ -87,7 +87,7 @@ class SkillScanner:
         self._security_cache_hits: int = 0
         self._security_audit_submitted: int = 0
         self._security_audit_pending: int = 0
-        # license 预检的“技能级结论复用”缓存（每次 start_scan 重置）：
+        # license 增量判定的“技能级结论复用”缓存（每次 start_scan 重置）：
         # key=(skill_dir, 归一化 declared)，value=(license, flag, checked)。
         # 同一 skill 的 latest 行与多个 tag 版本通常共享目录与声明，只判定一次。
         self._license_cache: dict[
@@ -138,7 +138,7 @@ class SkillScanner:
         self._security_cache_hits = 0
         self._security_audit_submitted = 0
         self._security_audit_pending = 0
-        # 每轮仓库扫描重新计算 license 预检结论，避免复用上一轮仓库内容变化
+        # 每轮仓库扫描重新计算 license 增量判定结论，避免复用上一轮仓库内容变化
         # 之前的旧结论（checker 内部的目录缓存同样只在本轮内有效）。
         self._license_cache = {}
         if not repo_root.exists():
@@ -578,7 +578,7 @@ class SkillScanner:
             merged_metadata['security_audit'] = security.audit_details
         security_elapsed = time.perf_counter() - security_started_at
 
-        # license 预检：在 discover 扫描阶段同步完成一次判定，使新入库/内容
+        # license 增量判定：在 discover 扫描阶段同步完成一次判定，使新入库/内容
         # 变化的 skill 立即带有 license 类型与合规结论。
         license_started_at = time.perf_counter()
         license_type, license_flag, license_checked = await self._resolve_license_result(
@@ -672,7 +672,7 @@ class SkillScanner:
         relative_path: str,
         declared: Any,
     ) -> tuple[str | None, int | None, bool]:
-        """在 discover 扫描阶段做一次 license 预检。
+        """在 discover 扫描阶段做一次 license 增量判定。
 
         返回 ``(license 类型, license_compliant, 是否完成检查)``：
 
@@ -714,7 +714,7 @@ class SkillScanner:
             license_type = verdict_to_license(result.verdict)
             flag = verdict_to_flag(result.verdict.status)
         except Exception:
-            # 单条预检失败不影响 skill 入库：保持 NULL/原值，等待下一轮重试
+            # 单条增量判定失败不影响 skill 入库：保持 NULL/原值，等待下一轮重试
             _logger.warning(
                 '[Discover] license pre-check failed: skill_dir=%s repo=%s',
                 skill_dir,
