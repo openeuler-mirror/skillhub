@@ -537,8 +537,8 @@ class LicenseChecker:
             )
             return proc.returncode, proc.stdout.decode("utf-8", "ignore") if text else proc.stdout
         except subprocess.TimeoutExpired:
-            logger.warning("git command timeout: %s", " ".join(cmd[:3]))
+            logger.warning("git command timeout: %s", " ".join(cmd))
             return 124, "" if text else b""
         except OSError:
-            logger.warning("git command failed: %s", " ".join(cmd[:3]), exc_info=True)
+            logger.warning("git command failed: %s", " ".join(cmd), exc_info=True)
             return 1, "" if text else b""

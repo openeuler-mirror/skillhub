@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from src.ai.category_classifier import DeepSeekCategoryClassifier
+from src.ai.llm import LLM_SLOTS
 from src.utils.git_operations import GitOperations
 from src.core.categories import CANONICAL_CATEGORIES
 from src.security.audit_trigger import trigger_existing_skill_audit
@@ -620,10 +621,10 @@ class SkillScanner:
             'updated_at': datetime.now(timezone.utc),
         }
         if return_skill_model:
-            # 字段完备才对外可见（见 skill_readiness.is_skill_complete）：此处
-            # 按 risk_score + category 判定；license / license_compliant 仅作为
-            # 元数据记录，不参与可见性。扫描中即在 catalog，故同时复位下架
-            # 标志（恢复可见）。
+            # 字段完备才对外可见（见 skill_readiness.is_skill_complete）：新扫描
+            # 对象 license 尚未检查（None 不拦截），此处按 risk_score + category
+            # 判定；license_compliant 由 license 任务独立维护。扫描中即在
+            # catalog，故同时复位下架标志（恢复可见）。
             common['is_complete'] = is_skill_complete(
                 {'risk_score': security.risk_score, 'category': category}
             )
@@ -843,13 +844,15 @@ class SkillScanner:
         if self.category_classifier is None:
             category_cache[skill_id] = declared_category
             return declared_category
-        category = await asyncio.to_thread(
-            self.category_classifier.classify,
-            skill_file=skill_file,
-            metadata=metadata,
-            content=content,
-            source_url=source_url,
-        )
+        # 与 audit 复核 / remediation 分类共享全局 LLM 信号量，避免并发调用 LLM。
+        async with LLM_SLOTS:
+            category = await asyncio.to_thread(
+                self.category_classifier.classify,
+                skill_file=skill_file,
+                metadata=metadata,
+                content=content,
+                source_url=source_url,
+            )
         category_cache[skill_id] = category
         return category
 

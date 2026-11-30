@@ -4,8 +4,8 @@
   ``save_discover_result_file``（remediation 结果文件同样复用后者）
 - skill 级统计：``collect_skill_stats``（分类分布 / 安全检测 / 索引创建）
 - 结果分类：``classify_discover_result``
-- ``<key>_note`` 说明：counters / skill_stats / remediation_run 各字段含义，
-  随结果 JSON 内嵌输出，便于离线解读
+- ``<key>_note`` 说明：counters / skill_stats 各字段含义随 discover 结果 JSON
+  内嵌输出，便于离线解读
 
 从 ``skillcrawler/main.py`` 拆出：本模块只依赖 stdlib + sqlalchemy +
 src.core.config，src/jobs 内部（discover_scheduler / remediation）同层引用，
@@ -36,7 +36,7 @@ COUNTER_NOTES: dict[str, str] = {
     "failed": "当前仓库处理失败（clone/fetch 或扫描异常），详见 repos[].error",
 }
 
-# skill_stats / remediation_run 各项含义，同样以 <key>_note 内嵌输出（与设计文档 §11 口径一致）
+# skill_stats 各项含义，同样以 <key>_note 内嵌输出（与设计文档 §11 口径一致）
 SKILL_STATS_NOTES: dict[str, str] = {
     "total_skills": "skills 表 Skill 总数（latest Skill，不含 Tag 版本）",
     "category_distribution": "分类分布 {category: count}，按数量降序；NULL / 空 / other / others 统一归入 others",
@@ -78,12 +78,23 @@ EMBEDDING_RUN_NOTES: dict[str, str] = {
     "stale_skipped": "编码期间内容发生变化或记录消失的行数",
     "skipped": "本轮跳过补建的原因",
 }
-# remediation_run 三个补齐任务各自的 <key>_note 口径
+LICENSE_BACKFILL_NOTES: dict[str, str] = {
+    "total": "本轮扫描到的 license 缺口行数（license_compliant 为空）",
+    "checked": "本轮成功写入三态的行数",
+    "compliant": "判定为合规（license_compliant=1）的行数",
+    "non_compliant": "判定为不合规（license_compliant=0）的行数",
+    "failed": "判定异常或 error（本轮未写库）的行数",
+    "skipped": "本轮跳过补 license 的原因",
+}
+# remediation_run 各补齐任务各自的 <key>_note 口径
 REMEDIATION_TASK_NOTES: dict[str, dict[str, str]] = {
     "security": SECURITY_BACKFILL_NOTES,
     "category": CATEGORY_BACKFILL_NOTES,
     "embedding": EMBEDDING_RUN_NOTES,
+    "license": LICENSE_BACKFILL_NOTES,
 }
+# 各补齐任务共有字段（duration）的说明
+REMEDIATION_DURATION_NOTE = "本任务耗时"
 
 
 def _with_notes(data: dict[str, Any], notes: dict[str, str]) -> dict[str, Any]:
@@ -104,9 +115,10 @@ def remediation_run_with_notes(
     merged: dict[str, Any] = {}
     for task_name, task_stats in remediation_run.items():
         if isinstance(task_stats, dict):
-            merged[task_name] = _with_notes(
-                task_stats, REMEDIATION_TASK_NOTES.get(task_name, {})
-            )
+            noted = _with_notes(task_stats, REMEDIATION_TASK_NOTES.get(task_name, {}))
+            if "duration" in task_stats:
+                noted["duration_note"] = REMEDIATION_DURATION_NOTE
+            merged[task_name] = noted
         else:
             merged[task_name] = task_stats
     return merged
@@ -345,7 +357,7 @@ def save_discover_result_file(
     """把一轮结果写入 JSON 文件；失败仅记录 warning，不影响主流程。
 
     file_prefix 决定文件名前缀（``<prefix>-<时间戳>.json``）；补齐循环
-    （src/jobs/remediation.py）以 ``remediation`` 前缀复用本函数并以
+    （src/jobs/remediation/__init__.py）以 ``remediation`` 前缀复用本函数并以
     ``log=False`` 关掉这里的成功日志，改用自身的 ``[Remediation]`` 前缀打印，
     避免同一结果文件重复打印成功日志。
     """
@@ -368,7 +380,7 @@ def save_discover_result_file(
         return path
     except Exception:
         # 前缀随 file_prefix 变化：discover 调用打 "discover"，补齐调用打
-        # "remediation"（见 src/jobs/remediation.py）
+        # "remediation"（见 src/jobs/remediation/__init__.py）
         logger.warning("Failed to save %s result file", file_prefix, exc_info=True)
         return None
 
@@ -381,15 +393,14 @@ def build_discover_result_document(
     config_keys: list[str],
     counters: dict[str, int],
     repo_details: list[dict[str, Any]],
-    remediation_run: dict[str, Any] | None,
     skill_stats: dict[str, Any] | None,
 ) -> dict[str, Any]:
     """构建一轮 discover 的结果文档（CLI 与自动调度共用，口径完全一致）。
 
-    skill_stats 由调用方采集传入（查询失败传 None）；remediation_run 为
-    security / category / embedding 三个补齐任务的统计（详见
-    src/jobs/remediation.py）。counters / skill_stats / remediation_run
+    skill_stats 由调用方采集传入（查询失败传 None）；counters / skill_stats
     的每个字段均内嵌 <key>_note 说明。耗时与最慢仓库统计由 repo_details 推导。
+    补跑衍生字段缺口（remediation）已抽离为独立任务，结果单独落盘
+    remediation-<ts>.json，不并入本结果文档。
     """
     if skill_stats is not None:
         log_skill_stats(skill_stats)
@@ -410,9 +421,6 @@ def build_discover_result_document(
         "counters": _with_notes(counters, COUNTER_NOTES),
         "skill_stats": skill_stats_with_notes(skill_stats)
         if skill_stats is not None
-        else None,
-        "remediation_run": remediation_run_with_notes(remediation_run)
-        if remediation_run is not None
         else None,
         "total_seconds": round(run_elapsed, 3),
         "avg_seconds_per_repo": round(avg_elapsed, 3),

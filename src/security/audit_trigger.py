@@ -1,7 +1,7 @@
 """安全审计触发：为一条已入库的 skill 记录发起 Jenkins 检测。
 
 扫描路径（``src.skills.skill_scanner``）与安全补齐路径
-（``src/ai/security_backfill.py``）共用本实现，保证物化 blob、async 触发、
+（``src/jobs/remediation/security.py``）共用本实现，保证物化 blob、async 触发、
 失败降级的口径完全一致。
 
 ``git_ops`` 为 ``src.utils.git_operations`` 的 GitOperations（爬虫与补齐

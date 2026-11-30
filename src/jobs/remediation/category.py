@@ -25,9 +25,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import or_, text, update
+from sqlalchemy import and_, or_, text, update
 
 from src.ai.category_classifier import DeepSeekCategoryClassifier
+from src.ai.llm import LLM_SLOTS
 from src.core.database import AsyncSessionLocal
 from src.models.orm import Skill
 
@@ -117,13 +118,15 @@ async def _classify_rows(
     pairs: list[tuple[uuid.UUID, str]] = []
     for row in rows:
         try:
-            category = await asyncio.to_thread(
-                classifier.classify,
-                skill_file=Path(f"{row.name or row.id}/SKILL.md"),
-                metadata=row.extra_metadata,
-                content=row.content or "",
-                source_url=str(row.extra_metadata.get("source_url") or ""),
-            )
+            # 与 audit 复核共享全局 LLM 信号量，避免两处同时并发调用 LLM。
+            async with LLM_SLOTS:
+                category = await asyncio.to_thread(
+                    classifier.classify,
+                    skill_file=Path(f"{row.name or row.id}/SKILL.md"),
+                    metadata=row.extra_metadata,
+                    content=row.content or "",
+                    source_url=str(row.extra_metadata.get("source_url") or ""),
+                )
         except Exception:
             stats.failed += 1
             logger.exception("%s classify exception: skill_id=%s", LOG_PREFIX, row.id)
@@ -145,9 +148,9 @@ async def _write_categories(pairs: list[tuple[uuid.UUID, str]]) -> int:
     async with AsyncSessionLocal() as session:
         for row_id, category in sorted(pairs, key=lambda pair: pair[0]):
             result = await session.execute(
-                # 回填 category 后，字段完备只需 risk_score 非空；
-                # license 不参与可见性。必填字段清单见
-                # src/skills/skill_readiness.COMPLETE_REQUIRED_FIELDS。
+                # 回填 category 后，字段完备需 risk_score 非空且 license 未判为
+                # 不合规（license_compliant==0 视为不完备；NULL 未检查不拦截）。
+                # 必填字段清单见 src/skills/skill_readiness.COMPLETE_REQUIRED_FIELDS。
                 update(Skill)
                 .where(
                     Skill.id == row_id,
@@ -155,7 +158,10 @@ async def _write_categories(pairs: list[tuple[uuid.UUID, str]]) -> int:
                 )
                 .values(
                     category=category,
-                    is_complete=Skill.risk_score.is_not(None),
+                    is_complete=and_(
+                        Skill.risk_score.is_not(None),
+                        Skill.license_compliant.is_distinct_from(0),
+                    ),
                 )
             )
             updated += result.rowcount or 0

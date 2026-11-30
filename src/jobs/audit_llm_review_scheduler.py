@@ -90,7 +90,11 @@ class AuditLLMReviewScheduler:
     没有待复核记录时，直接睡到下一个窗口开始。
     """
 
-    def __init__(self, config: AuditLLMReviewConfig):
+    def __init__(
+        self,
+        config: AuditLLMReviewConfig,
+        remediation_first_round_done: asyncio.Event | None = None,
+    ):
         config = _resolve_review_config(config, get_settings())
         self._config = config
         self._api_key = config.api_key
@@ -121,6 +125,9 @@ class AuditLLMReviewScheduler:
         self._file_cache = FileContentCache(config.context_cache_max_bytes)
         self._running = False
         self._task: asyncio.Task[None] | None = None
+        # 上游补齐（remediation）首轮完成信号：复核开始前等待，避免与 discover
+        # 首轮扫描及衍生字段补齐并发；无上游时为 None，直接开始。
+        self._remediation_first_round_done = remediation_first_round_done
 
     # ------------------------------------------------------------------
     # 生命周期
@@ -184,6 +191,11 @@ class AuditLLMReviewScheduler:
 
     async def _loop(self) -> None:
         start, end = self._check_window_args()
+        # 等待上游补齐（remediation）首轮完成后才开始复核，避免与 discover 首轮
+        # 扫描及衍生字段补齐并发；与 remediation 等待 discover round_done 同一种
+        # 「构造注入上游信号、循环内自行等待」的方式。
+        if self._remediation_first_round_done is not None:
+            await self._remediation_first_round_done.wait()
         while self._running:
             now = self._now()
             window = resolve_window(now, start, end)
@@ -735,13 +747,25 @@ def _resolve_review_config(
     )
 
 
-async def start_audit_llm_review_scheduler() -> AuditLLMReviewScheduler | None:
-    """按配置创建并启动 LLM 复核调度器；未启用时返回 None。"""
+async def start_audit_llm_review_scheduler(
+    remediation_scheduler: Any | None = None,
+) -> AuditLLMReviewScheduler | None:
+    """按配置创建并启动 LLM 复核调度器；未启用时返回 None。
+
+    ``remediation_scheduler`` 提供上游补齐首轮完成信号；传入时复核会等其首轮
+    完成后才开始（无上游时立即开始），与 remediation 等待 discover round_done
+    保持同一种「构造注入上游信号」的方式。
+    """
     settings = get_settings()
     config = settings.audit_llm_review
     if not config.enabled:
         logger.info("disabled (audit_llm_review.enabled=false)")
         return None
-    scheduler = AuditLLMReviewScheduler(config)
+    remediation_first_round_done = (
+        remediation_scheduler.first_round_done
+        if remediation_scheduler is not None
+        else None
+    )
+    scheduler = AuditLLMReviewScheduler(config, remediation_first_round_done=remediation_first_round_done)
     await scheduler.start()
     return scheduler

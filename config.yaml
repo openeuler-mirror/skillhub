@@ -107,8 +107,9 @@ discover_scheduler:
 # - license：具体 license 类型（归一化 SPDX 表达式，如 MIT / MIT AND Apache-2.0）
 # - license_compliant：1=已检查且合规，0=已检查不合规，NULL=未检查
 # discover 扫描新入库/内容变化的 skill 时同步做一次预检并写入两个字段，
-# 不删除任何 skill。两个字段目前仅作元数据记录，不参与可见性过滤；
-# 全量复核与可见性限制策略后续由其他开发者统一规划实现。
+# 不删除任何 skill。license 仅作元数据记录；license_compliant 为三态标记，
+# 其中 0（不合规）通过 is_complete 联动使该 skill 从列表/搜索/统计口径隐藏；
+# 全量复核与更完整的可见性限制策略后续由其他开发者统一规划实现。
 # 环境变量覆盖示例：LICENSE_CHECK__ENABLED=true
 license_check:
   enabled: true
@@ -130,6 +131,13 @@ license_check:
     remote_cache_ttl_days: 7
     remote_fetch: true
     git_timeout: 60
+
+# 后台 license 全量重判：跟随 remediation 每轮结束触发，对 skills/skill_versions
+# 全部行重新判定 license 三态，让历史结论随准入清单刷新。成本较高，默认开启。
+# 环境变量覆盖示例：LICENSE_RELICENSING__ENABLED=true
+license_relicensing:
+  enabled: true
+  result_dir: ""              # 每轮结果 JSON 保存目录；留空则用 storage.local_path/logs
 
 # 后台定时 LLM 复核：每天 01:00-08:00（按 timezone 解释，默认北京时间，
 # 与容器 TZ 解耦）

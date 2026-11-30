@@ -30,11 +30,11 @@ class _AuditReviewLogAdapter(logging.LoggerAdapter):
 def get_logger(name: str = "scheduler") -> logging.LoggerAdapter[None]:
     """按子模块名返回带统一前缀的 logger。
 
-    底层 logger 名为 ``src.jobs.audit_llm_review.<name>``，父级与调度器一致，
+    底层 logger 名为 ``src.jobs.audit_llm_review_scheduler.<name>``，父级与调度器一致，
     共享同一套日志级别配置；来源由消息中的 ``[AuditLLMReview]`` 前缀区分。
     """
     return _AuditReviewLogAdapter(
-        logging.getLogger(f"src.jobs.audit_llm_review.{name}"), {}
+        logging.getLogger(f"src.jobs.audit_llm_review_scheduler.{name}"), {}
     )
 
 

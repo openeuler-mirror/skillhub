@@ -78,8 +78,7 @@ flowchart TD
     F4 --> W
     F8 --> W
     W --> Y[下一仓库]
-    Y -->|全部仓库完成| Y2["补跑衍生字段缺口（remediation）<br/>security 风险分 → category 分类 → embedding 向量"]
-    Y2 --> Y3["输出结果表和 summary<br/>（counters 说明 + skill 统计 + 补跑结果，见 §10.1）"]
+    Y -->|全部仓库完成| Y2["输出结果表和 summary<br/>（counters 说明 + skill 统计，见 §10.1）"]
 ```
 
 ## 1.1 关键代码索引
@@ -146,7 +145,8 @@ start_scan(..., skill_paths, skill_path_filter)          # skill_paths 已在上
 
 license 预检使用本轮 discover 复用的 `LicenseChecker`，结果只写入
 `license` / `license_compliant` 两个字段；**不满足 license 要求不会跳过或删除
-skill**，两个字段当前仅作元数据记录，不参与可见性过滤。详见 §6.4。
+skill**，但 `license_compliant` 判为 `0`（不合规）会使 is_complete=false，从列表/
+搜索/统计口径排除；`license` 仅作元数据记录。详见 §6.4。
 
 # 2. openEuler-skills仓库
 ## 2.1 触发入口
@@ -191,7 +191,8 @@ owner 的三种贡献。配置格式以 openEuler-skills 仓库的真实 `skill.
 与 CLI 共用同一 `build_configured_discover_requests` /`discover_configured_skill_repository` 执行路径。  
 
 ### 2.1.3 discover扫描结束
-discover扫描结束后，补跑衍生字段缺口（`_run_remediations_safe()`），并写入`discover-<时间戳>.json` 结果文件。
+discover扫描结束后，采集 skill 级统计（`_collect_skill_stats_safe()`），并写入
+`discover-<时间戳>.json` 结果文件。
 
 后台 `discover_scheduler` 按配置时刻触发下一轮扫描；CLI 模式不走调度器，
 但扫描阶段同样执行 license 预检。
@@ -494,9 +495,9 @@ error  = commit unchanged
 
 历史版本曾在此分支内联为 `risk_score IS NULL` 的记录重提 Jenkins 检测
 （`_retry_unscored_security_audits`，结果 `security_retried`）；现已抽离到
-统一补齐框架 [`src/jobs/remediation.py`](../../src/jobs/remediation.py)：
+统一补齐框架 [`src/jobs/remediation/__init__.py`](../../src/jobs/remediation/__init__.py)：
 安全补审计改为**全局扫描**所有 `risk_score` 缺口行（不限于本轮扫到且 commit
-未变的仓库），在每轮 discover 末尾执行，覆盖面更大、
+未变的仓库），在 discover 每轮结束后由 `RemediationScheduler` 触发执行，覆盖面更大、
 且与 category / embedding 补齐同构。未评分记录的重试流程（还原 `SKILL.md`
 相对路径 → 重新提交 Jenkins → 更新 `extra_metadata.security_audit` →
 upsert `security_audits` → 保持 `risk_score=NULL` 等 collector 回填）不变，
@@ -589,8 +590,8 @@ flowchart TD
 ```
 
 license 不再是 discover 的跳过条件：构建 latest / 声明版本 / Tag 版本时都会做一次
-license 预检，结果写入 record 的 `license` 与 `license_compliant`。两字段当前仅作
-元数据记录，不参与可见性过滤。判定细节见 §6.4。
+license 预检，结果写入 record 的 `license` 与 `license_compliant`。`license_compliant`
+参与完备性判定（`0` 判为不合规视为不完备），`license` 仅作元数据记录。判定细节见 §6.4。
 
 ## 6.1 latest Skill
 
@@ -782,7 +783,8 @@ source_author`）的兜底；②③ 是仓库层 `author` 的两级兜底，由
 
 discover 在构建每个 record 时同步完成一次 license 预检，使新入库/内容变化的
 skill 立即拥有 `license` 与 `license_compliant`。预检**只标记，不删除、不跳过**
-任何 skill；两个字段目前仅作元数据记录，不参与可见性过滤。
+任何 skill；`license_compliant` 判为 `0` 时使 is_complete=false（从可见口径排除），
+`license` 仅作元数据记录。
 
 ### 6.4.1 字段语义
 
@@ -822,11 +824,11 @@ skill 立即拥有 `license` 与 `license_compliant`。预检**只标记，不�
 
 ### 6.4.5 与全量复核、可见性限制的关系
 
-- license 定时/全量复核任务已移除，discover 扫描内的预检是当前唯一的
-  字段写入路径；
-- 字段当前仅作元数据记录，**不参与列表/搜索/下载/详情等可见性过滤**；
-- 存量数据补齐、跟随准入清单更新结论、缓存回收与可见性限制策略，后续由
-  其他开发者统一规划实现。
+- license 独立的定时/全量重判任务已移除，字段写入现有两条路径：discover 扫描内的
+  预检，以及 remediation 的 license 全量重判（keyset 分页遍历全部行，覆盖写回三态）；
+- `license_compliant=0` 参与完备性判定（is_complete=false），从列表/搜索/统计
+  可见口径排除；`license` 仅作元数据记录，详情、版本列表、下载不因 license
+  结论拦截；
 
 # 7. Category 分类
 
@@ -1063,7 +1065,7 @@ branch 和 local_path 在扫描前以 `commit=False` 更新（只 flush 不提�
 Skills、SkillVersions、本轮新 SecurityAudit，以及 Repo 的最终 HEAD、数量和 done
 状态要么一起成功，要么一起回滚。开始前写入的 `discovering` 状态和失败后的
 `failed` 状态仍各自单独提交，以便外部观察任务状态；统一补齐
-（[`src/jobs/remediation.py`](../../src/jobs/remediation.py)）是扫描
+（[`src/jobs/remediation/__init__.py`](../../src/jobs/remediation/__init__.py)）是扫描
 结束后的独立短事务批次，不进入本事务。
 
 写入 `security_audits` 有两种情况：① 运行时 `_security_audit_triggered=true` 且获得
@@ -1105,15 +1107,13 @@ skill仓库扫描结果：
 |---|---|
 | `counters` | 仓库级统计，各项含义见下表（与 §10 结果类型口径一致） |
 | `skill_stats` | skill 级统计（口径：`skills` 表 latest Skill，不含 Tag 版本） |
-| `remediation_run` | 本轮补齐三类衍生字段缺口的执行结果（`security` / `category` / `embedding`），见 §10.1.3 |
 | `repos` | 每仓明细：`url` / `outcome` / `skill_num` / `duration_seconds`，失败仓另含 `error` |
 
-除上表四个聚合对象外，顶层还含标量字段 `started_at` / `finished_at` / `total_repos` /
+除上表三个聚合对象外，顶层还含标量字段 `started_at` / `finished_at` / `total_repos` /
 `config_keys` / `total_seconds` / `avg_seconds_per_repo` / `slowest_repos`。
 
-`counters` / `skill_stats`（含 `security_audit`、`index_creation` 子对象）/
-`remediation_run`（各任务子对象）的每个字段均内嵌 `<key>_note` 文字说明
-（如 `created` → `created_note`），随文件输出便于离线解读：
+`counters` / `skill_stats`（含 `security_audit`、`index_creation` 子对象）的每个字段
+均内嵌 `<key>_note` 文字说明（如 `created` → `created_note`），随文件输出便于离线解读：
 
 ### 10.1.1 counters 各项含义
 
@@ -1137,23 +1137,6 @@ skill仓库扫描结果：
 | `security_audit.failed` | 安全检测失败：`risk_score` 为空且无异步检测进行中（触发失败或终态无报告） |
 | `security_audit.failed_skills` | 失败明细（`skill_id` / `name` / `source_url`），最多 50 条，超出由 `failed_skills_truncated` 标记 |
 
-### 10.1.3 补齐结果（remediation_run）
-
-`remediation_run` 是本轮补跑衍生字段缺口（§1 流程图 Y2 节点）的执行结果，
-含 `security` / `category` / `embedding` 三个任务各自的统计（实现见
-[`src/jobs/remediation.py`](../../src/jobs/remediation.py)）：
-
-| 任务 | 正常执行输出 | 跳过/异常输出 |
-|---|---|---|
-| `security` | `SecurityBackfillStats.as_dict()`：`total` / `triggered` / `failed` / `skipped` | 锁占用 → `{"skipped":"..."}`；检测关闭 / skillspector 不可用 → 完整 `as_dict()`（`skipped` 字段为原因） |
-| `category` | `BackfillStats.as_dict()`：`total` / `filled` / `unclassified` / `failed` / `skipped`（见 [`category_backfill.py`](../../src/ai/category_backfill.py)） | 锁占用 → `{"skipped":"..."}`；分类器不可用 → 完整 `as_dict()`（`skipped` 字段为原因） |
-| `embedding` | `ReindexStats.as_dict()`：`total` / `indexed` / `failed_batches` / `failed_rows` / `skipped_empty` / `stale_skipped`（见 [`src/ai/embedding_indexer.py`](../../src/ai/embedding_indexer.py)） | 锁占用 / 语义搜索未启用 → `{"skipped":"..."}` |
-
-只有「锁占用」（三个任务）与「embedding 语义搜索未启用」返回裸 `{"skipped":"..."}`；
-security/category 的能力不可用返回带 `skipped` 字段的完整统计对象。任务级兜底异常
-（三个任务通用）输出 `{"error":"remediation task failed"}`。单任务锁被占用或失败
-只记录在该任务的统计里，不影响其余任务执行。
-
 `skill_stats.index_creation` 是索引状态的存量口径（全库），四项为互斥三分法，
 `indexed + missing + not_required` 恒等于 `total`：
 
@@ -1161,7 +1144,7 @@ security/category 的能力不可用返回带 `skipped` 字段的完整统计对
 |---|---|
 | `total` | skills 表 Skill 总数 |
 | `indexed` | 已建 embedding 的 Skill 数（不论是否已审计） |
-| `missing` | 已审计但 embedding 缺失的 Skill 数（**索引创建失败**，等下轮 discover 补跑自愈） |
+| `missing` | 已审计但 embedding 缺失的 Skill 数（**索引创建失败**，等下轮 discover 结束后的补齐自愈） |
 | `not_required` | 未审计且未建索引（`risk_score` 与 `embedding` 均为空）的 Skill 数，暂不建索引属预期状态 |
 
 # 11. 删除与统计值重算

@@ -63,19 +63,6 @@ def _fake_result(**flags):
     return SimpleNamespace(skill_num=2, url="https://atomgit.com/a/b", **flags)
 
 
-@pytest.fixture(autouse=True)
-def _isolate_remediation():
-    """统一屏蔽补跑任务：避免测试触达 Jenkins / DB / embedding 服务。
-
-    需要验证补跑口径的用例自行 patch 同一目标即可覆盖此默认值。
-    """
-    with patch(
-        "src.jobs.remediation.run_remediations",
-        AsyncMock(return_value={}),
-    ):
-        yield
-
-
 class TestRunDiscoverOnce:
     @pytest.fixture
     def requests(self):
@@ -149,18 +136,6 @@ class TestRunDiscoverOnce:
             _fake_result(_unchanged=True),
             _fake_result(_removed_existing=True),
         ]
-        remediation_run = {
-            "security": {"total": 2, "triggered": 2, "failed": 0, "skipped": None},
-            "category": {"total": 0, "filled": 0, "unclassified": 0, "failed": 0, "skipped": None},
-            "embedding": {
-                "total": 1,
-                "indexed": 1,
-                "failed_batches": 0,
-                "failed_rows": 0,
-                "skipped_empty": 0,
-                "stale_skipped": 0,
-            },
-        }
 
         with (
             patch(
@@ -170,10 +145,6 @@ class TestRunDiscoverOnce:
             patch(
                 "src.jobs.discover_scheduler.AsyncSessionLocal"
             ) as session_factory,
-            patch(
-                "src.jobs.remediation.run_remediations",
-                AsyncMock(return_value=remediation_run),
-            ),
         ):
             session_factory.return_value = AsyncMock()
             manager = SimpleNamespace(
@@ -207,22 +178,6 @@ class TestRunDiscoverOnce:
         assert document["config_keys"] == ["community"]
         # 各区块每项为 <key> + <key>_note（统计查询失败时 skill_stats 为 null）
         assert document["skill_stats"] is None
-        # remediation_run 三个任务各自带 <key>_note
-        run_doc = document["remediation_run"]
-        assert run_doc["security"]["triggered"] == 2
-        assert run_doc["security"]["triggered_note"] == "本轮成功重新触发 Jenkins 检测的行数"
-        assert run_doc["category"]["filled"] == 0
-        assert run_doc["category"]["filled_note"] == "本轮成功写入分类的行数"
-        embed_run = run_doc["embedding"]
-        assert embed_run["indexed"] == 1
-        assert embed_run["indexed_note"] == "本轮成功写入 embedding 的行数"
-        assert embed_run["total_note"] == "本轮扫描到的待编码行数"
-        for task_stats in run_doc.values():
-            assert all(
-                task_stats[f"{key}_note"]
-                for key in task_stats
-                if not key.endswith("_note")
-            )
         assert "started_at" in document
         assert "finished_at" in document
         assert "total_seconds" in document

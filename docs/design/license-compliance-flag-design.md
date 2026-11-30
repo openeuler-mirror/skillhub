@@ -15,15 +15,6 @@ license 类型与合规结论。早期方案在入库阶段直接删除 license 
 - `license`：本次判定得到的**具体 license 类型**（归一化 SPDX 表达式）；
 - `license_compliant`：三态合规结论（`1` / `0` / `NULL`）。
 
-当前实现范围（按代码检视意见收敛）：
-
-- **保留**：字段定义与迁移、license 判定引擎、discover 扫描内的 license 预检、
-  字段写入与 API 透出；
-- **已移除**：基于 `license` / `license_compliant` 的可见性过滤，以及 license
-  定时/全量复核任务（`src/jobs/license_check.py` 及 worker 中的调度接线）；
-- **后续规划**：数据可见性限制、存量数据全量复核、缓存自动回收，由其他开发者
-  统一规划实现。
-
 ### 设计目标
 
 | 目标 | 说明 |
@@ -47,7 +38,7 @@ flowchart LR
     end
 
     subgraph api["API"]
-        A1[列表 / 搜索 / 统计] --> A2[不做 license 可见性过滤]
+        A1[列表 / 搜索 / 统计] --> A2["license_compliant=0 判为不完备<br/>经 is_complete 从可见口径排除"]
         A3[详情 / 版本列表 / 下载] --> A4[不做 license 拦截]
         A5[响应字段] --> A6["透出 license + license_compliant"]
     end
@@ -63,9 +54,8 @@ flowchart LR
 - discover **会 import** license 判定模块：每轮惰性构建一个 `LicenseChecker`，
   对本次构建的 record 做预检，只写 `license` / `license_compliant`；不跳过、
   不删除任何 skill。
-- API 只读取字段做展示，**不做**任何可见性判断；字段值为 `0` 的 Skill 仍会
-  出现在列表、搜索、详情与下载中。
-- license 定时/全量复核任务已移除，discover 扫描是当前唯一的字段写入路径。
+- API 列表/搜索/统计按 `is_complete` 过滤：`license_compliant=0` 判为不完备，
+  与必填字段缺失同等排除；详情、版本列表、下载不因 license 结论拦截。
 
 ---
 
@@ -350,7 +340,7 @@ flowchart TD
 - **内容未变的存量行**：整行字段不更新，`license` / `license_compliant`
   也保持不变；
 - **范围边界**：本方案只覆盖 discover 增量（新入库、内容变化）；存量记录的
-  全量复核与回填由独立的定时任务负责（另行实现）；
+  全量重判由 remediation 每轮结束后的 `LicenseRelicensingScheduler` 负责；
 - **仓库级前置判断**：仓库 HEAD 与 `skill_repos.repository_commit_id` 相同
   时整仓跳过，不会触发预检（既有扫描行为）；
 - 两个字段必须成对写入，避免出现“新类型 + 旧结论”的错配；
@@ -368,13 +358,13 @@ flowchart TD
 
 ## 六、API 行为
 
-### 6.1 不做可见性过滤
+### 6.1 可见性过滤
 
-当前版本中 `license_compliant` **不参与**任何数据可见性判断：
+当前版本中 `license_compliant` 参与技能完备性（可见性）判定，`license` 仍仅作元数据记录：
 
 | 入口 | 行为 |
 |------|------|
-| Skill 列表 / 搜索 / 统计 | 只按原有可见口径（如 `risk_score` 非空）过滤，不看 license 字段 |
+| Skill 列表 / 搜索 / 统计 | 按 `is_complete` 过滤；`license_compliant=0`（判为不合规）视为不完备，与 `risk_score`/`category` 缺失同等排除 |
 | Skill 详情 | 只要记录存在即返回，不因 `license_compliant=0` 返回 404 |
 | 审计信息 / 审计报告 | 同上，不做 license 拦截 |
 | 版本列表 | 返回全部版本行，不按版本行结论过滤 |
@@ -416,6 +406,14 @@ license_check:
 
 原定时任务专用配置（`start_time`、`timezone`、`batch_size`、
 `remote_cache_keep_days`、`remote_concurrency`）已随任务移除。
+
+全量重判由独立开关控制（默认开启，成本较高）：
+
+```yaml
+license_relicensing:
+  enabled: true                # remediation 每轮结束触发一次全量重判
+  result_dir: ""               # 空则 <storage.local_path>/logs
+```
 
 `remote_cache_root` 同时用于远程仓库缓存与 `_local` 物化缓存；缓存目录无自动
 回收（原任务中的回收逻辑已移除），磁盘占用需运维关注，后续规划中补齐。
@@ -462,8 +460,7 @@ license_check:
 2. 确认 `license_check.enabled=true` 且准入清单地址可访问；
 3. 启动 worker / 触发一轮 discover：新入库与内容变化的 skill 会带上预检结果；
 4. 抽查 `license` / `license_compliant` 两列；
-5. 存量记录：本方案只处理 discover 增量，仓库 HEAD 未变时整仓跳过；存量
-   `NULL` 回填与全量复核由独立的定时任务负责（另行实现）。
+5. 存量未变动的 skill 会在 remediation 每轮结束后的 license 全量重判中补齐。
 
 ### 9.2 常用核查 SQL
 
@@ -493,9 +490,9 @@ LIMIT 50;
 
 | 现象 | 可能原因 | 处理 |
 |------|----------|------|
-| 大量 `license_compliant IS NULL` | 存量记录未参与扫描；本方案只处理 discover 增量 | 先检查准入清单与仓库可访问性；存量回填等待独立定时复核任务 |
+| 大量 `license_compliant IS NULL` | 存量记录未参与扫描，或预检持续失败 | 先检查准入清单与仓库可访问性；下一轮 license 全量重判会覆盖 |
 | discover 日志出现「仓库文件树不可用」 | 本地 clone 缺失、远端拉取失败，或 `_local` 物化缓存目录已被删除 | 检查仓库可访问性、token、`git_timeout`；清理该仓库 `_local` 缓存后重扫。该分支不会写 0 |
-| 存量 `0` 一直不被修正 | 本方案只处理 discover 增量，仓库 HEAD 未变时整仓跳过 | 由独立定时复核任务处理（另行实现） |
+| 存量 `0` 一直不被修正 | 仓库 HEAD 未变时整仓跳过 discover 预检 | 由 remediation 之后的 license 全量重判覆盖 |
 | 全部新记录为 0 | 声明表达式非法 / 清单格式变化 | 查看 `reasons`，确认清单版本 |
 | 新入库 skill 的 `license` 为空 | 预检时准入清单不可用 / checker 初始化失败 | 查 discover 日志 `license pre-check`；下一轮扫描会重试 |
 | `license` 与 `license_compliant` 不一致 | 两列必须成对写入；出现不一致通常是手工改库或旧数据 | 用 9.2 的异常 SQL 排查 |
@@ -539,45 +536,4 @@ cd wittyhub
 .venv/bin/python -m pytest tests/test_license_check.py tests/test_worker.py \
   tests/test_discover_scheduler.py -q
 ```
-
 ---
-
-## 十一、后续规划
-
-以下能力已从当前实现中移除，由其他开发者统一规划：
-
-1. **数据可见性限制**：确定 `license_compliant=0` 在列表、搜索、详情、版本、
-   下载等入口的处理策略（过滤 / 404 / 其他），以及对应的索引与统计口径；
-2. **全量复核**：存量 `NULL` 回填、不依赖仓库变更的定期复检、跟随准入清单
-   更新存量结论，以及多副本并发控制（如 advisory lock），由独立的定时任务
-   实现；
-3. **缓存回收**：恢复远程缓存与 `_local` 物化缓存的自动清理，避免磁盘长期
-   增长；
-4. **前端展示**：基于已透出的 `license` / `license_compliant` 增加类型与
-   三态标识，帮助用户理解标记含义。
-
----
-
-## 十二、代码索引
-
-| 文件 | 变更 |
-|------|------|
-| `migrations/versions/015_add_license_compliant.py` | 新增三态字段与 CHECK 约束 |
-| `migrations/versions/017_add_skill_license.py` | 新增 `license TEXT` 字段（两表） |
-| `src/models/orm.py` | `Skill` / `SkillVersion` 新增 `license`、`license_compliant` |
-| `src/models/repository.py` | 预检成功时成对写入两列；不做 license 可见性过滤 |
-| `src/api/schemas/skill.py` | `SkillResponse.license` / `license_compliant` |
-| `src/api/routes/skills.py` | 响应透出两字段；不做 license 拦截 |
-| `src/indexer/search.py` | 检索结果透出两字段；不做 license 过滤 |
-| `src/skills/license/gate_engine.py` | 判定引擎（vendored，声明优先改造）；license 文件/目录识别规则 |
-| `src/skills/license/scanner.py` | 仓库文件树准备、目录级缓存、marker 新鲜度 |
-| `src/skills/license/runtime.py` | checker 构建、`verdict_to_flag`、`verdict_to_license` |
-| `src/skills/license/access_list.py` | 准入清单拉取、缓存与过期降级 |
-| `src/skills/skill_scanner.py` | discover 内联预检、`(skill_dir, 声明)` 缓存、`_license_checked` 标记 |
-| `src/skills/skill_manager.py` | 每轮惰性构建/复用 `LicenseChecker`，扫描结束 `close()` |
-| `src/jobs/discover_scheduler.py` | discover 定时调度与 `first_round_done` 信号（不再通知 license 任务） |
-| `src/jobs/worker.py` | discover 首轮后启动 LLM 审核与 collector（不再启动 license 任务） |
-| `src/core/config.py` / `config.yaml` | `license_check` 精简为 discover 预检配置 |
-| `tests/test_license_check.py` | 判定、预检、缓存与路径边界回归用例 |
-| `tests/test_worker.py` | LLM 审核启动时序与失败隔离 |
-| `tests/test_discover_scheduler.py` | 调度循环与首轮完成信号 |
