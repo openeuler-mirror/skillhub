@@ -11,7 +11,7 @@ worker:
 
 ## 职责
 
-`api` 是无状态 Web 服务，不启动任何后台任务。本服务（单副本、`replicas: 1`）承载全部后台任务，按顺序为：SkillSpector 采集器 → 一次性迁移 → discover 定时调度 → remediation 补齐 → license 全量重判 → LLM 审核。
+`api` 是无状态 Web 服务，不启动任何后台任务。本服务（单副本、`replicas: 1`）承载全部后台任务，按顺序为：SkillSpector 采集器 → 一次性迁移 → discover 定时调度 → remediation 补齐 → license 全量重判 → LLM 复核。
 
 后台任务的启动时序、各任务职责与依赖约束详见
 [`worker-tasks-design.md`](../../docs/design/worker-tasks-design.md)。
