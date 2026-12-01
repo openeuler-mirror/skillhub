@@ -63,8 +63,8 @@ class TestMultiPass:
             AuditLLMReviewConfig(
                 api_key="test",
                 max_findings_per_audit=200,
-                result_dir=str(tmp_path),
-            )
+            ),
+            worker=_worker(result_dir=str(tmp_path)),
         )
         row = {"id": "audit-1", "audited_at": datetime.now(), "details": make_details()}
         fetch_calls: list[object] = []
@@ -157,38 +157,85 @@ class TestDeadline:
 
 class TestSchedulerGating:
     @pytest.mark.asyncio
-    async def test_loop_waits_for_first_round_done_before_window(self, monkeypatch):
-        """复核循环在进入每日窗口前等待上游（remediation）首轮完成信号。"""
+    async def test_loop_waits_upstream_then_runs_once_per_tick(self, monkeypatch):
+        """复核循环每轮由上游完成信号触发；信号未置位时不执行复核。"""
         import asyncio
 
-        remediation_first_round_done = asyncio.Event()
+        upstream_done = asyncio.Event()
         scheduler = AuditLLMReviewScheduler(
             AuditLLMReviewConfig(api_key="test"),
-            remediation_first_round_done=remediation_first_round_done,
+            upstream_done=upstream_done,
         )
-        entered = asyncio.Event()
+        # 固定在截止时刻前（默认 worker.end_time=08:00），确保本轮有截止
+        monkeypatch.setattr(
+            scheduler,
+            "_now",
+            lambda: datetime(2026, 1, 1, 2, 0, tzinfo=scheduler._tz),
+        )
+        runs: list[object] = []
 
-        def fake_now():
-            entered.set()
-            # 固定返回窗口外时刻（默认窗口 01:00-08:00），进入 window is None 分支
-            return datetime(2026, 1, 1, 12, 0, 0, tzinfo=scheduler._tz)
+        async def fake_run(deadline=None):
+            runs.append(deadline)
+            return {"stopped": "no_work"}
 
-        async def fake_sleep(_target):
-            await asyncio.sleep(0)
-
-        monkeypatch.setattr(scheduler, "_now", fake_now)
-        monkeypatch.setattr(scheduler, "_sleep_until", fake_sleep)
+        monkeypatch.setattr(scheduler, "run_once", fake_run)
 
         await scheduler.start()
         for _ in range(10):
             await asyncio.sleep(0)
-        # 信号未 set：不应进入窗口循环（_now 未被调用）
-        assert entered.is_set() is False
+        # 信号未 set：不应执行复核
+        assert runs == []
 
-        remediation_first_round_done.set()
+        upstream_done.set()
         for _ in range(10):
             await asyncio.sleep(0)
-        assert entered.is_set() is True
+        assert len(runs) == 1
+        # 信号已被消费，等待下一次任务链触发
+        assert upstream_done.is_set() is False
+
+        upstream_done.set()
+        for _ in range(10):
+            await asyncio.sleep(0)
+        assert len(runs) == 2
+
+        await scheduler.stop()
+
+    @pytest.mark.asyncio
+    async def test_loop_skips_round_after_worker_end_time(self, monkeypatch):
+        """worker.end_time 是整条链截止时刻：到点后复核直接跳过。"""
+        import asyncio
+
+        upstream_done = asyncio.Event()
+        scheduler = AuditLLMReviewScheduler(
+            AuditLLMReviewConfig(api_key="test"),
+            upstream_done=upstream_done,
+            worker=SimpleNamespace(
+                start_time="00:00",
+                end_time="08:00",
+                timezone="Asia/Shanghai",
+                result_dir="",
+                result_keep_days=30,
+            ),
+        )
+        monkeypatch.setattr(
+            scheduler,
+            "_now",
+            lambda: datetime(2026, 1, 1, 9, 0, tzinfo=scheduler._tz),
+        )
+        runs: list[object] = []
+
+        async def fake_run(deadline=None):
+            runs.append(deadline)
+            return {"stopped": "no_work"}
+
+        monkeypatch.setattr(scheduler, "run_once", fake_run)
+
+        await scheduler.start()
+        upstream_done.set()
+        for _ in range(10):
+            await asyncio.sleep(0)
+        assert runs == []
+        assert upstream_done.is_set() is False
 
         await scheduler.stop()
 
@@ -205,7 +252,8 @@ class TestModelFallback:
                     name="provider-model",
                     base_url="https://provider.example/v1",
                     api_key="provider-key",
-                )
+                ),
+                worker=_worker(),
             ),
         )
         scheduler = AuditLLMReviewScheduler(
@@ -230,7 +278,8 @@ class TestModelFallback:
                     name="provider-model",
                     base_url="https://provider.example/v1",
                     api_key="provider-key",
-                )
+                ),
+                worker=_worker(),
             ),
         )
         scheduler = AuditLLMReviewScheduler(AuditLLMReviewConfig())
@@ -244,7 +293,7 @@ class TestModelFallback:
         monkeypatch.setattr(
             module,
             "get_settings",
-            lambda: SimpleNamespace(model=SimpleNamespace()),
+            lambda: SimpleNamespace(model=SimpleNamespace(), worker=_worker()),
         )
         scheduler = AuditLLMReviewScheduler(AuditLLMReviewConfig())
         assert scheduler._config.model == ""
@@ -256,9 +305,6 @@ class TestConfig:
     def test_code_defaults(self):
         config = AuditLLMReviewConfig()
         assert config.enabled is False
-        assert config.start_time == "01:00"
-        assert config.end_time == "08:00"
-        assert config.timezone == "Asia/Shanghai"
         assert config.model == ""
         assert config.base_url == ""
         assert config.max_findings_per_audit == 200
@@ -267,43 +313,87 @@ class TestConfig:
         from src.core.config import Settings
 
         settings = Settings.from_yaml("config.yaml")
-        assert settings.audit_llm_review.enabled is True
-        assert settings.audit_llm_review.start_time == "01:00"
-        assert settings.audit_llm_review.end_time == "08:00"
-        assert settings.audit_llm_review.timezone == "Asia/Shanghai"
+        assert settings.worker.audit_llm_review.enabled is True
+        assert settings.worker.start_time == "00:00"
+        assert settings.worker.end_time == "08:00"
+        assert settings.worker.timezone == "Asia/Shanghai"
         # 留空表示复用 model.providers 当前 provider
-        assert settings.audit_llm_review.model == ""
-        assert settings.audit_llm_review.base_url == ""
+        assert settings.worker.audit_llm_review.model == ""
+        assert settings.worker.audit_llm_review.base_url == ""
 
     def test_env_override_keeps_hhmm_string(self, monkeypatch):
         from src.core.config import Settings
 
-        monkeypatch.setenv("AUDIT_LLM_REVIEW__START_TIME", "2:00")
-        monkeypatch.setenv("AUDIT_LLM_REVIEW__END_TIME", "8:00")
+        monkeypatch.setenv("WORKER__START_TIME", "1:00")
+        monkeypatch.setenv("WORKER__END_TIME", "8:00")
         settings = Settings.from_yaml("config.yaml")
-        assert settings.audit_llm_review.start_time == "2:00"
-        assert settings.audit_llm_review.end_time == "8:00"
-        assert parse_hhmm(settings.audit_llm_review.start_time) == (2, 0)
+        assert settings.worker.start_time == "1:00"
+        assert settings.worker.end_time == "8:00"
+        assert parse_hhmm(settings.worker.start_time) == (1, 0)
+        assert parse_hhmm(settings.worker.end_time) == (8, 0)
 
 
-class TestSchedulerWindowValidation:
-    def test_scheduler_rejects_reversed_window(self):
+def _worker(**overrides):
+    values = {
+        "start_time": "00:00",
+        "end_time": "08:00",
+        "timezone": "Asia/Shanghai",
+        "result_dir": "",
+        "result_keep_days": 30,
+    }
+    values.update(overrides)
+    return SimpleNamespace(**values)
+
+
+class TestSchedulerDeadlineValidation:
+    def test_scheduler_rejects_invalid_end_time(self):
         scheduler = AuditLLMReviewScheduler(
-            AuditLLMReviewConfig(start_time="08:00", end_time="02:00")
+            AuditLLMReviewConfig(api_key="test"),
+            worker=_worker(end_time="25:00"),
         )
         with pytest.raises(ValueError):
-            scheduler._check_window_args()
+            scheduler._check_end_arg()
+
+    def test_deadline_is_none_after_end_time(self, monkeypatch):
+        scheduler = AuditLLMReviewScheduler(
+            AuditLLMReviewConfig(api_key="test"),
+            worker=_worker(end_time="08:00"),
+        )
+        monkeypatch.setattr(
+            scheduler,
+            "_now",
+            lambda: datetime(2026, 1, 1, 9, 0, tzinfo=scheduler._tz),
+        )
+        assert scheduler._deadline((8, 0)) is None
+
+    def test_deadline_is_today_end_time_before_end(self, monkeypatch):
+        scheduler = AuditLLMReviewScheduler(
+            AuditLLMReviewConfig(api_key="test"),
+            worker=_worker(end_time="08:00"),
+        )
+        monkeypatch.setattr(
+            scheduler,
+            "_now",
+            lambda: datetime(2026, 1, 1, 3, 0, tzinfo=scheduler._tz),
+        )
+        assert scheduler._deadline((8, 0)) == datetime(
+            2026, 1, 1, 8, 0, tzinfo=scheduler._tz
+        )
 
 
 class TestWindowTimezone:
     def test_window_clock_ignores_container_tz(self, monkeypatch):
-        # 容器 TZ 为 UTC 时，窗口仍按配置时区（默认北京时间）解释
+        # 容器 TZ 为 UTC 时，worker 时区仍按配置（默认北京时间）解释
         monkeypatch.setenv("TZ", "UTC")
-        scheduler = AuditLLMReviewScheduler(AuditLLMReviewConfig(api_key="test"))
+        scheduler = AuditLLMReviewScheduler(
+            AuditLLMReviewConfig(api_key="test"),
+            worker=_worker(),
+        )
         assert scheduler._now().utcoffset() == timedelta(hours=8)
 
-    def test_window_clock_follows_configured_timezone(self):
+    def test_window_clock_follows_worker_timezone(self):
         scheduler = AuditLLMReviewScheduler(
-            AuditLLMReviewConfig(api_key="test", timezone="UTC")
+            AuditLLMReviewConfig(api_key="test"),
+            worker=_worker(timezone="UTC"),
         )
         assert scheduler._now().utcoffset() == timedelta(0)

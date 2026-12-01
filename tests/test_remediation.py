@@ -142,6 +142,37 @@ class TestRunRemediationAndSave:
 
 
 class TestRemediationScheduler:
+    async def test_skips_round_when_past_worker_end_time(self, monkeypatch):
+        """worker.end_time 是整条链截止时刻：到点后不再开始补齐。"""
+        import asyncio
+        from datetime import datetime
+        from types import SimpleNamespace
+
+        from src.jobs.remediation_scheduler import RemediationScheduler
+
+        round_done = asyncio.Event()
+        scheduler = RemediationScheduler(
+            round_done,
+            worker=SimpleNamespace(
+                start_time="00:00", end_time="08:00", timezone="Asia/Shanghai"
+            ),
+        )
+        run = AsyncMock()
+        monkeypatch.setattr(
+            "src.jobs.remediation_scheduler.run_remediation_and_save", run
+        )
+        monkeypatch.setattr(
+            "src.jobs.remediation_scheduler.now_in",
+            lambda tz: datetime(2026, 1, 1, 9, 0),
+        )
+        round_done.set()
+        await scheduler.start()
+        for _ in range(5):
+            await asyncio.sleep(0)
+        run.assert_not_awaited()
+        assert scheduler.round_done.is_set() is True
+        await scheduler.stop()
+
     async def test_triggers_remediation_after_round_done(self):
         """discover 每轮结束（round_done set）触发一次补齐，并 clear 信号防重入。"""
         import asyncio
@@ -168,13 +199,11 @@ class TestRemediationScheduler:
         run_remediation.assert_awaited_once()
         # 消费后 clear，避免同一信号重复触发
         assert round_done.is_set() is False
-        # 首轮补齐结束后置位 first_round_done，供下游任务（如 LLM 审核）等待
-        assert scheduler.first_round_done.is_set() is True
-        # 每轮补齐结束同样置位 round_done，供 license 全量重判调度器消费
+        # 每轮补齐结束置位 round_done，供 license 全量重判 / LLM 复核等待
         assert scheduler.round_done.is_set() is True
 
-    async def test_stop_sets_first_round_done_without_round(self):
-        """即使未触发任何补齐轮，stop 也置位 first_round_done / round_done，避免等待方挂起。"""
+    async def test_stop_sets_round_done_without_round(self):
+        """即使未触发任何补齐轮，stop 也置位 round_done，避免等待方挂起。"""
         import asyncio
 
         from src.jobs.remediation_scheduler import RemediationScheduler
@@ -182,10 +211,8 @@ class TestRemediationScheduler:
         round_done = asyncio.Event()
         scheduler = RemediationScheduler(round_done)
         await scheduler.start()
-        assert scheduler.first_round_done.is_set() is False
         assert scheduler.round_done.is_set() is False
         await scheduler.stop()
-        assert scheduler.first_round_done.is_set() is True
         assert scheduler.round_done.is_set() is True
 
 
