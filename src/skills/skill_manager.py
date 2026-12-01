@@ -18,7 +18,7 @@ from src.skills.config import (
 )
 from src.ai.category_classifier import (
     CategoryClassificationError,
-    DeepSeekCategoryClassifier,
+    LLMCategoryClassifier,
 )
 from src.utils.git_operations import GitOperations
 from src.skills.openeuler_sig import build_openeuler_repo_sig_mapping
@@ -95,10 +95,10 @@ class SkillManager:
         if self.workspace_base is None:
             self.workspace_base = Path(settings.storage.local_path).expanduser().resolve()
 
-        category_classifier: DeepSeekCategoryClassifier | None = None
+        category_classifier: LLMCategoryClassifier | None = None
         security_detector: SecurityDetector | None = None
         try:
-            category_classifier = DeepSeekCategoryClassifier(self.catalog_path)
+            category_classifier = LLMCategoryClassifier(self.catalog_path)
         except Exception as exc:
             _logger.warning('[Discover] Failed to initialize category classifier: %s', exc)
 

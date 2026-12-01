@@ -15,7 +15,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from src.ai.category_classifier import DeepSeekCategoryClassifier
+from src.ai.category_classifier import LLMCategoryClassifier
 from src.ai.llm import LLM_SLOTS
 from src.utils.git_operations import GitOperations
 from src.core.categories import CANONICAL_CATEGORIES
@@ -68,7 +68,7 @@ class SkillScanner:
         self,
         git_ops: GitOperations,
         skill_repository: SkillRepository,
-        category_classifier: DeepSeekCategoryClassifier | None = None,
+        category_classifier: LLMCategoryClassifier | None = None,
         security_detector: SecurityDetector | None = None,
         security_async_mode: bool = False,
         license_checker: LicenseChecker | None = None,
