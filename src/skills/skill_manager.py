@@ -209,7 +209,7 @@ class SkillManager:
         # DB 删除成功后再清本地 clone 目录，失败时保持本地与 DB 一致
         await self.skill_repo_repository.delete_skill_repository(stored.id)
         self._cleanup_local_clone(stored.local_path)
-        # 删除后自愈统计值（contributors.skill_count / skill_repos.skill_num），
+        # 删除后重算统计值（contributors.skill_count / skill_repos.skill_num），
         # 内部容错，失败仅告警不影响删除结果
         await self._reconcile_skill_statistics()
 
@@ -437,7 +437,7 @@ class SkillManager:
         return repository
 
     async def _reconcile_skill_statistics(self) -> None:
-        """扫描落库后按 skills 表实际数据自愈统计值。
+        """扫描落库后按 skills 表实际数据重算统计值。
 
         修正三类漂移：skill 被删除后 contributors.skill_count /
         skill_repos.skill_num 的残留、多作者仓库只刷新单一 author 的
@@ -473,7 +473,7 @@ class SkillManager:
 
         软隐藏下 skill / skill_versions 行全部保留，仅把名下 skills 与
         skill_repos 的 ``is_soft_deleted`` 置 true（由 ``soft_delete_skill_repositories``
-        实现）；隐藏后自愈统计值（contributors.skill_count / skill_repos.skill_num），
+        实现）；隐藏后重算统计值（contributors.skill_count / skill_repos.skill_num），
         孤儿作者不在此步物理清理。
         """
         # 保守守卫：catalog 存在解析失败（损坏/空/非 dict）的 skill.yaml 时，
@@ -548,7 +548,7 @@ class SkillManager:
         )
         await self.skill_repo_repository.soft_delete_skill_repositories(removed_ids)
 
-        # 隐藏后自愈统计值；软隐藏下 skill 行仍在，孤儿作者不在此步物理清理
+        # 隐藏后重算统计值；软隐藏下 skill 行仍在，孤儿作者不在此步物理清理
         await self._reconcile_skill_statistics()
         _logger.info(
             '[Discover] catalog removal sync done: repos_hidden=%d',
@@ -883,7 +883,7 @@ class SkillManager:
         """统计可见（is_complete 且未下架 is_soft_deleted=false）的 unique skill 数。
 
         与 ``SkillRepository.reconcile_skill_nums`` 的可见口径一致，避免扫描
-        写入值与自愈统计互相翻转。
+        写入值与统计重算互相翻转。
         """
         return len(
             {

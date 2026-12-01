@@ -53,7 +53,7 @@ SECURITY_AUDIT_NOTES: dict[str, str] = {
 INDEX_CREATION_NOTES: dict[str, str] = {
     "total": "skills 表 Skill 总数",
     "indexed": "已建 embedding 的 Skill 数（不论字段是否完备或是否已下架）",
-    "missing": "字段完备且未下架但 embedding 缺失的 Skill 数（索引创建失败，等下轮 discover 补跑自愈）",
+    "missing": "字段完备且未下架但 embedding 缺失的 Skill 数（索引创建失败，等下轮 discover 补齐）",
     "not_required": "字段未完备或已下架且未建索引的 Skill 数，暂不建索引属预期状态",
 }
 SECURITY_BACKFILL_NOTES: dict[str, str] = {
@@ -308,12 +308,12 @@ def classify_discover_result(result: Any) -> str:
 
 
 def resolve_discover_result_dir(result_dir: str = "") -> Path:
-    """结果保存目录：优先显式 result_dir 配置，否则 storage.local_path/logs。"""
+    """结果保存目录：显式 result_dir → worker.result_dir → storage.local_path/logs。"""
     if result_dir.strip():
         return Path(result_dir.strip()).expanduser()
     from src.core.config import get_settings
 
-    configured = get_settings().discover_scheduler.result_dir.strip()
+    configured = get_settings().worker.result_dir.strip()
     if configured:
         return Path(configured).expanduser()
     return Path(get_settings().storage.local_path) / "logs"
@@ -375,8 +375,12 @@ def save_discover_result_file(
         )
         if log:
             logger.info("[Discover] %s result saved to %s", file_prefix, path)
-        # 清理超过一个月的日期归档目录，避免结果文件无限累积
-        _cleanup_old_result_dirs(target_root)
+        # 清理超过保留期的日期归档目录，避免结果文件无限累积
+        from src.core.config import get_settings
+
+        _cleanup_old_result_dirs(
+            target_root, retain_days=get_settings().worker.result_keep_days
+        )
         return path
     except Exception:
         # 前缀随 file_prefix 变化：discover 调用打 "discover"，补齐调用打

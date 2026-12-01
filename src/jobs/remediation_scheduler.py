@@ -14,91 +14,62 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from typing import Any
+from datetime import datetime
 
+from src.core.config import WorkerConfig, get_settings
+from src.core.scheduling import now_in
+from src.jobs.chained_task_runner import ChainedTaskRunner
 from src.jobs.remediation import run_remediation_and_save
 
 logger = logging.getLogger(__name__)
 LOG_PREFIX = "[Remediation]"
 
 
-class RemediationScheduler:
+class RemediationScheduler(ChainedTaskRunner):
     """discover 每轮结束后触发一轮补齐的后台任务。
 
-    - ``_discover_round_done``：DiscoverScheduler 每轮结束都会 set 的信号；本
-      任务消费后 clear，下轮结束再次 set。clear 在运行前完成，若运行期间再有一轮
+    - 上游完成信号：DiscoverScheduler 每轮结束都会 set；本任务消费后 clear，
+      下轮结束再次 set。clear 在运行前完成，若运行期间再有一轮
       结束（discover 每轮之间隔一天，实际不会发生），信号也不会被吞（处理完会
       回到 wait 继续等待）。
     - ``round_done``：本调度器每轮补齐结束都会 set 的信号，供 license 全量重判
       调度器消费（每轮 set，消费者 clear）。
     """
 
-    def __init__(self, discover_round_done: asyncio.Event):
-        self._discover_round_done = discover_round_done
-        self._running = False
-        self._task: asyncio.Task[None] | None = None
-        # 本调度器首轮补齐结束信号：供依赖其完成后启动的后台任务（如 LLM
-        # 审核）等待；区别于注入的 discover 每轮信号 _discover_round_done。
-        self.first_round_done = asyncio.Event()
-        # 本调度器每轮补齐结束信号：供 license 全量重判调度器消费（每轮 set，
-        # 消费者 clear）；区别于首轮信号 first_round_done。
-        self.round_done = asyncio.Event()
+    def __init__(
+        self,
+        discover_round_done: asyncio.Event,
+        worker: WorkerConfig | None = None,
+    ):
+        super().__init__(
+            upstream_done=discover_round_done,
+            worker=worker,
+            logger=logger,
+            log_prefix=LOG_PREFIX,
+        )
 
-    async def start(self) -> None:
-        if self._running:
-            return
-        self._running = True
-        self._task = asyncio.create_task(self._loop())
-        logger.info("%s scheduler started", LOG_PREFIX)
+    def _now(self) -> datetime:
+        return now_in(self._tz)
 
-    async def stop(self) -> None:
-        self._running = False
-        if self._task is not None:
-            self._task.cancel()
-            try:
-                await self._task
-            except asyncio.CancelledError:
-                pass
-            self._task = None
-        # 释放等待者：停机可能取消尚未运行任何补齐的循环，置位首轮 / 每轮信号
-        # 避免等待方挂起。
-        self.first_round_done.set()
-        self.round_done.set()
-        logger.info("%s scheduler stopped", LOG_PREFIX)
-
-    async def _loop(self) -> None:
-        while self._running:
-            await self._discover_round_done.wait()
-            if not self._running:
-                return
-            self._discover_round_done.clear()
-            try:
-                await run_remediation_and_save()
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                # 单轮失败不退出调度器：记录后等待下一轮 discover 结束
-                logger.exception("%s round failed", LOG_PREFIX)
-            finally:
-                # 首轮（无论成功 / 异常 / 被取消）一旦结束即释放等待者；
-                # Event.set 幂等，后续每轮重复设置无副作用。
-                self.first_round_done.set()
-                # 每轮结束（无论成功 / 异常）释放 license 全量重判等待者。
-                self.round_done.set()
+    async def _run_round(self, deadline: datetime | None) -> dict:
+        return await run_remediation_and_save()
 
 
 async def start_remediation_scheduler(
-    discover_scheduler: Any,
+    upstream_round_done: asyncio.Event | None = None,
 ) -> RemediationScheduler | None:
-    """创建并启动 remediation 补齐调度器；discover 未启用时返回 None。
+    """创建并启动 remediation 补齐调度器；无上游触发源时返回 None。
 
-    不新增独立开关，跟随 ``discover_scheduler.enabled``：discover 关闭后
-    remediation 不再有触发源，单独运行也无意义。返回的调度器由 worker 持有，
-    关闭时调用 ``stop``。
+    开关由 worker 按 ``worker.remediation.enabled`` 判断，触发源为上游每轮
+    完成信号（正常情况下是 discover 的 ``round_done``，discover 关闭时直接
+    使用定时任务链触发信号）。返回的调度器由 worker 持有，关闭时调用 ``stop``。
     """
-    if discover_scheduler is None:
-        logger.info("%s disabled (discover_scheduler not started)", LOG_PREFIX)
+    if upstream_round_done is None:
+        logger.info("%s disabled (no upstream round_done)", LOG_PREFIX)
         return None
-    scheduler = RemediationScheduler(discover_scheduler.round_done)
+    scheduler = RemediationScheduler(
+        upstream_round_done,
+        worker=get_settings().worker,
+    )
     await scheduler.start()
     return scheduler

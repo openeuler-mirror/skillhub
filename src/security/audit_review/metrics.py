@@ -7,7 +7,7 @@
 - 每轮一份 :class:`RunStats`，负责轮次汇总日志（平均/最慢、token、限流等待、
   误报规则 Top N、失败/跳过明细）与结构化结果 JSON；
 - 结果文件写入 ``audit-review-<时间戳>.json``，字段内嵌 ``<key>_note`` 说明，
-  并按 ``result_keep_days`` / ``result_max_files`` 清理历史文件。
+  历史文件由 ``worker.result_keep_days`` 按日期目录统一清理。
 
 结果文件复用 ``src.skills.discover_result.save_discover_result_file``，但关闭
 其成功日志（``log=False``），改由本模块打 ``[AuditLLMReview]`` 前缀日志。
@@ -15,7 +15,6 @@
 
 from __future__ import annotations
 
-import time
 from collections import Counter
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -153,11 +152,19 @@ class AuditRecord:
 class RunStats:
     """一轮复核的累计指标与汇总输出。"""
 
-    def __init__(self, run_id: str, config: AuditLLMReviewConfig):
+    def __init__(
+        self,
+        run_id: str,
+        config: AuditLLMReviewConfig,
+        timezone: str = "Asia/Shanghai",
+        window: dict[str, str] | None = None,
+    ):
         self.run_id = run_id
         self.config = config
-        # 轮次时间与窗口时区保持一致，避免结果文件里出现两种时间基准
-        self.started_at = now_in(resolve_timezone(config.timezone))
+        self.timezone = timezone
+        self.window = window or {"timezone": timezone}
+        # 轮次时间与复核窗口时区保持一致，避免结果文件里出现两种时间基准
+        self.started_at = now_in(resolve_timezone(timezone))
         self.counters: dict[str, int] = {
             "reviewed": 0,
             "partial": 0,
@@ -309,7 +316,7 @@ class RunStats:
 
     def document(self, finished_at: datetime | None = None) -> dict[str, Any]:
         """构建结果文件文档；每个统计块内嵌 ``<key>_note`` 说明。"""
-        finished = finished_at or now_in(resolve_timezone(self.config.timezone))
+        finished = finished_at or now_in(resolve_timezone(self.timezone))
         duration = max(0.0, (finished - self.started_at).total_seconds())
         slowest = sorted(
             self.audits, key=lambda item: item.duration_seconds, reverse=True
@@ -322,11 +329,7 @@ class RunStats:
             "finished_at": finished.isoformat(timespec="seconds"),
             "duration_seconds": round(duration, 3),
             "stopped": self.stopped,
-            "window": {
-                "start_time": self.config.start_time,
-                "end_time": self.config.end_time,
-                "timezone": self.config.timezone,
-            },
+            "window": self.window,
             "model": {
                 "name": self.config.model,
                 "base_url": self.config.base_url,
@@ -393,10 +396,8 @@ def _with_notes(data: dict[str, Any], notes: dict[str, str]) -> dict[str, Any]:
 
 
 def resolve_result_dir(configured: str) -> Path:
-    """结果目录：优先 audit_llm_review.result_dir，否则 storage.local_path/logs。
-
-    不跟随 discover_scheduler.result_dir，避免两类任务的结果文件混在同一目录。
-    """
+    """结果目录：优先传入的 result_dir（调度器传 worker.result_dir），
+    否则 storage.local_path/logs。"""
     text = (configured or "").strip()
     if text:
         return Path(text).expanduser()
@@ -405,38 +406,14 @@ def resolve_result_dir(configured: str) -> Path:
     return Path(get_settings().storage.local_path) / "logs"
 
 
-def prune_result_files(directory: Path, keep_days: int, max_files: int) -> int:
-    """清理历史结果文件：按 mtime 倒序保留最近 max_files 份且不早于 keep_days。
-
-    删除失败只跳过，不影响主流程；返回实际删除数量。
-    """
-    try:
-        files = sorted(
-            directory.glob(f"{RESULT_PREFIX}-*.json"),
-            key=lambda item: item.stat().st_mtime,
-            reverse=True,
-        )
-    except OSError:
-        return 0
-    cutoff = time.time() - keep_days * 86400 if keep_days > 0 else None
-    removed = 0
-    for index, path in enumerate(files):
-        try:
-            too_many = max_files > 0 and index >= max_files
-            too_old = cutoff is not None and path.stat().st_mtime < cutoff
-            if too_many or too_old:
-                path.unlink()
-                removed += 1
-        except OSError:
-            continue
-    return removed
-
-
-def save_run_result(document: dict[str, Any], config: AuditLLMReviewConfig) -> Path | None:
-    """保存一轮结果并按配置清理历史文件。"""
+def save_run_result(
+    document: dict[str, Any],
+    result_dir: str = "",
+) -> Path | None:
+    """保存一轮结果；历史文件由日期目录的保留天数清理。"""
     from src.skills.discover_result import save_discover_result_file
 
-    target_dir = resolve_result_dir(config.result_dir)
+    target_dir = resolve_result_dir(result_dir)
     path = save_discover_result_file(
         document,
         result_dir=str(target_dir),
@@ -444,18 +421,5 @@ def save_run_result(document: dict[str, Any], config: AuditLLMReviewConfig) -> P
         log=False,
     )
     if path is None:
-        logger.warning("failed to save result file (dir=%s)", config.result_dir or "default")
-        return None
-    removed = prune_result_files(
-        path.parent,
-        keep_days=config.result_keep_days,
-        max_files=config.result_max_files,
-    )
-    if removed:
-        logger.info(
-            "pruned %d old result file(s) (keep_days=%d, max_files=%d)",
-            removed,
-            config.result_keep_days,
-            config.result_max_files,
-        )
+        logger.warning("failed to save result file (dir=%s)", result_dir or "default")
     return path

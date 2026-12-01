@@ -1,9 +1,9 @@
 """启动后台补分类：为 category 为空的 skills 行补跑 DeepSeek 分类。
 
-自愈缺口：分类降级落空（LLM 超时/503）的行，若 skill 内容一直不变，
+补齐缺口：分类降级落空（LLM 超时/503）的行，若 skill 内容一直不变，
 reconcile 的 `_is_content_unchanged` 会跳过更新，空分类永远补不上；
 本任务独立于扫描，在 API 启动后后台补跑一次（与 ``embed_missing`` 的
-启动自愈模式一致），每轮只处理 category IS NULL 的行，跑完即止。
+启动补跑模式一致），每轮只处理 category IS NULL 的行，跑完即止。
 
 并发安全：
 - pg_advisory_lock 与 discover 的分类/落库互斥，锁被占用时跳过本轮；

@@ -62,6 +62,7 @@ class ReviewDeadlineError(Exception):
 def build_partial_meta(
     config: AuditLLMReviewConfig,
     *,
+    timezone: str = "Asia/Shanghai",
     issues_count: int,
     reviewed_count: int,
     false_positive_indices: set[int],
@@ -72,8 +73,8 @@ def build_partial_meta(
     started_at: str | None,
     context_stats: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    # 元数据时间与窗口同一时区，带 +08:00 偏移
-    now = now_in(resolve_timezone(config.timezone)).isoformat(timespec="seconds")
+    # 元数据时间与 worker 复核时区一致，带 +08:00 偏移
+    now = now_in(resolve_timezone(timezone)).isoformat(timespec="seconds")
     meta: dict[str, Any] = {
         "status": "partial",
         "model": config.model,

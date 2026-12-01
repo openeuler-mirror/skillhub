@@ -283,7 +283,7 @@ def _is_retriable_encode_failure(exc: Exception) -> bool:
       拆半隔离出坏行后其余行可正常入库。
 
     服务不可达（ConnectError）、HTTPStatusError、写库失败等与输入体量无关，
-    拆半只会放大失败面，保持整批跳过、由下轮增量自愈。
+    拆半只会放大失败面，保持整批跳过、由下轮增量补齐。
     """
     if isinstance(exc, httpx.TimeoutException):
         return True

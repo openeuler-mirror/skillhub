@@ -4,8 +4,10 @@
 license 三态并无条件覆盖写回，使历史结论随最新准入清单刷新；判定复用
 ``src/skills/license`` 的 checker（每轮构建一次，整轮复用，finally close）。
 
-``LicenseRelicensingScheduler`` 监听 ``RemediationScheduler.round_done``，
-remediation 每轮结束后触发一次重判，结果落盘 ``license-relicensing-<ts>.json``；
+``LicenseRelicensingScheduler`` 监听上一任务每轮结束信号（remediation 已启动
+时为 ``RemediationScheduler.round_done``，否则由 worker 透传 discover 每轮结束
+或定时任务链触发信号），每轮结束后触发一次重判，结果落盘
+``license-relicensing-<ts>.json``；
 触发链为 discover 每轮 → remediation 每轮 → 本任务每轮。
 
 并发安全：pg_advisory_lock 与其它补齐任务互斥，锁被占用时抛 LockBusyError
@@ -26,8 +28,10 @@ from typing import Any
 
 from sqlalchemy import text
 
-from src.core.config import LicenseRelicensingConfig, get_settings
+from src.core.config import LicenseRelicensingConfig, WorkerConfig, get_settings
 from src.core.database import AsyncSessionLocal
+from src.core.scheduling import now_in
+from src.jobs.chained_task_runner import ChainedTaskRunner
 
 logger = logging.getLogger(__name__)
 LOG_PREFIX = "[LicenseRelicensing]"
@@ -178,7 +182,7 @@ async def _judge_rows(
             continue
         flag = verdict_to_flag(result.verdict.status)
         if flag is None:
-            # error：准入清单 / 仓库文件树不可用，本轮不写，保留原值等下轮自愈。
+            # error：准入清单 / 仓库文件树不可用，本轮不写，保留原值等下轮补齐。
             stats.add(row.table, failed=1)
             logger.info(
                 "%s unresolved: skill_id=%s repo_source=%s",
@@ -299,54 +303,35 @@ async def relicense_all(chunk_size: int = CHUNK_SIZE) -> BackfillStats:
             )
 
 
-class LicenseRelicensingScheduler:
-    """remediation 每轮结束后触发一轮 license 全量重判的后台任务。
+class LicenseRelicensingScheduler(ChainedTaskRunner):
+    """上一任务每轮结束后触发一轮 license 全量重判的后台任务。
 
-    ``remediation_round_done`` 为 RemediationScheduler 每轮结束都会 set 的
-    信号；本任务消费后 clear，下轮结束再次 set。
+    ``upstream_round_done`` 为上游每轮结束会 set 的信号（正常是 remediation
+    的 ``round_done``）；本任务消费后 clear，下轮结束再次 set。``round_done``
+    在每轮重判结束（成功 / 跳过 / 异常）后 set，供下游 LLM 复核调度器每轮
+    等待。
     """
 
     def __init__(
         self,
         config: LicenseRelicensingConfig,
-        remediation_round_done: asyncio.Event,
+        upstream_round_done: asyncio.Event,
+        worker: WorkerConfig | None = None,
     ):
+        super().__init__(
+            upstream_done=upstream_round_done,
+            worker=worker,
+            logger=logger,
+            log_prefix=LOG_PREFIX,
+        )
         self._config = config
-        self._remediation_round_done = remediation_round_done
-        self._running = False
-        self._task: asyncio.Task[None] | None = None
+        # 结果目录与其它任务共用 worker.result_dir，各任务用不同文件名前缀
+        self._result_dir = worker.result_dir if worker is not None else ""
+    def _now(self) -> datetime:
+        return now_in(self._tz)
 
-    async def start(self) -> None:
-        if self._running:
-            return
-        self._running = True
-        self._task = asyncio.create_task(self._loop())
-        logger.info("%s scheduler started", LOG_PREFIX)
-
-    async def stop(self) -> None:
-        self._running = False
-        if self._task is not None:
-            self._task.cancel()
-            try:
-                await self._task
-            except asyncio.CancelledError:
-                pass
-            self._task = None
-        logger.info("%s scheduler stopped", LOG_PREFIX)
-
-    async def _loop(self) -> None:
-        while self._running:
-            await self._remediation_round_done.wait()
-            if not self._running:
-                return
-            self._remediation_round_done.clear()
-            try:
-                await self._run_once()
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                # 单轮失败不退出调度器：记录后等待下一轮 remediation 结束
-                logger.exception("%s round failed", LOG_PREFIX)
+    async def _run_round(self, deadline: datetime | None) -> None:
+        await self._run_once()
 
     async def _run_once(self) -> None:
         if not get_settings().license_check.enabled:
@@ -371,7 +356,7 @@ class LicenseRelicensingScheduler:
         }
         saved = save_discover_result_file(
             document,
-            result_dir=self._config.result_dir,
+            result_dir=self._result_dir,
             file_prefix="license-relicensing",
             log=False,
         )
@@ -379,23 +364,26 @@ class LicenseRelicensingScheduler:
 
 
 async def start_license_relicensing_scheduler(
-    remediation_scheduler: Any,
+    upstream_round_done: asyncio.Event | None = None,
 ) -> LicenseRelicensingScheduler | None:
-    """创建并启动 license 全量重判调度器；未启用或 remediation 未启动时返回 None。
+    """创建并启动 license 全量重判调度器；未启用或无上游触发源时返回 None。
 
-    开关 ``license_relicensing.enabled``（默认开启）；remediation 未
-    启动（discover 关闭）时 license 全量重判没有触发源，也返回 None。返回的
+    开关 ``worker.license_relicensing.enabled``（默认开启）；触发源由 worker
+    决定：remediation 已启动时取 ``remediation.round_done``，否则跟随任务链
+    定时任务链触发信号 / discover.round_done；两者都不可用时无触发源，返回 None。返回的
     调度器由 worker 持有，关闭时调用 ``stop``。
     """
     settings = get_settings()
-    if not settings.license_relicensing.enabled:
-        logger.info("%s disabled (license_relicensing.enabled=false)", LOG_PREFIX)
+    if not settings.worker.license_relicensing.enabled:
+        logger.info("%s disabled (worker.license_relicensing.enabled=false)", LOG_PREFIX)
         return None
-    if remediation_scheduler is None:
-        logger.info("%s disabled (remediation_scheduler not started)", LOG_PREFIX)
+    if upstream_round_done is None:
+        logger.info("%s disabled (no upstream round_done)", LOG_PREFIX)
         return None
     scheduler = LicenseRelicensingScheduler(
-        settings.license_relicensing, remediation_scheduler.round_done
+        settings.worker.license_relicensing,
+        upstream_round_done,
+        worker=settings.worker,
     )
     await scheduler.start()
     return scheduler

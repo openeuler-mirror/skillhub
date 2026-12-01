@@ -403,7 +403,7 @@ class GitOperations:
         env = os.environ.copy()
         env.update(GIT_NON_INTERACTIVE_ENV)
         # 网络抖动会让懒拉取中断（如 SSL_ERROR_SYSCALL），已拉取的 blob 已在
-        # 本地对象库缓存，重试只补拉剩余对象，代价小且常能自愈
+        # 本地对象库缓存，重试只补拉剩余对象，代价小且通常重跑即恢复
         result: Any = None
         for attempt in range(1, MATERIALIZE_ATTEMPTS + 1):
             try:

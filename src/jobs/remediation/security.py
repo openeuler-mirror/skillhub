@@ -1,6 +1,6 @@
 """安全检测补跑：为 risk_score 缺口行重新触发 Jenkins 安全检测。
 
-自愈缺口：审计触发失败（Jenkins 不可达等）的行 risk_score 为空，内容不变时
+补齐缺口：审计触发失败（Jenkins 不可达等）的行 risk_score 为空，内容不变时
 reconcile 不重扫，缺口不会自行消失；本任务全局扫描缺口行（不限于某轮 discover
 扫到的仓库）并重新触发检测，评分由 SkillspectorCollector 异步回填。
 
