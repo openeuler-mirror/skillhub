@@ -2259,7 +2259,7 @@ repositories:
 
 
 class TestReconcileSkillStatistics:
-    """扫描落库后的统计自愈：contributors.skill_count / skill_repos.skill_num。"""
+    """扫描落库后的统计重算：contributors.skill_count / skill_repos.skill_num。"""
 
     def _make_manager(self, repo_repository, contributor_repository):
         return SkillManager(MagicMock(), repo_repository, contributor_repository)
@@ -2289,7 +2289,7 @@ class TestReconcileSkillStatistics:
         repo_repo.reconcile_skill_nums.side_effect = RuntimeError("boom")
         manager = self._make_manager(repo_repo, None)
 
-        # 不应抛异常：扫描结果已提交，统计自愈失败只告警
+        # 不应抛异常：扫描结果已提交，统计重算失败只告警
         await manager._reconcile_skill_statistics()
 
 
@@ -2876,7 +2876,10 @@ class TestDeepSeekCategoryClassifier:
             "src.ai.category_classifier.load_skill_categories",
             return_value=["Development and Build", "others"],
         ):
-            return DeepSeekCategoryClassifier(repository_path=None)
+            classifier = DeepSeekCategoryClassifier(repository_path=None)
+        # 配置中的 API Key 由 deploy/.env 注入，单测显式给值避免依赖环境
+        classifier.api_key = "test-key"
+        return classifier
 
     def test_classify_retries_transient_timeout_then_succeeds(self):
 
@@ -3127,7 +3130,7 @@ class TestAsyncNonBlocking:
 
 
 class TestDeleteCleanup:
-    """删除仓库/技能时的软关联清理与统计自愈。"""
+    """删除仓库/技能时的软关联清理与统计重算。"""
 
     async def test_delete_skill_repositories_cleans_skill_and_version_soft_links(self):
         skill_one, skill_two, version_one = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
