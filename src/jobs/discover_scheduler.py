@@ -1,13 +1,11 @@
-"""后台定时 discover 调度器。
+"""后台 discover 任务。
 
-服务启动时立即执行一轮 discover，并按 DiscoverSchedulerConfig
-（config.yaml 的 discover_scheduler 段）在每天固定时刻（start_time 按
-timezone 解释）再触发：
-读取 openEuler-skills catalog 中的仓库配置，逐仓库执行
-SkillManager.discover_configured_skill_repository。
+由 worker 定时任务链触发（启动立即一轮 + 每天
+``worker.start_time``）：读取 openEuler-skills catalog 中的仓库
+配置，逐仓库执行 SkillManager.discover_configured_skill_repository。
 
-调度基于纯 asyncio（跑完一轮 sleep 到下一个触发点），与 SkillspectorCollector
-的后台任务模式一致，不引入额外依赖。
+每轮结束置位 ``round_done``，驱动链上的下一个任务（remediation）。
+调度基于纯 asyncio，与 SkillspectorCollector 的后台任务模式一致。
 """
 
 from __future__ import annotations
@@ -19,8 +17,12 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from src.core.scheduling import next_daily, now_in, parse_hhmm, resolve_timezone
-from src.skills.skill_manager import SkillManager
+from src.core.config import DiscoverSchedulerConfig, WorkerConfig
+from src.core.database import AsyncSessionLocal
+from src.core.scheduling import now_in
+from src.jobs.chained_task_runner import ChainedTaskRunner
+from src.models.repository import ContributorRepository, SkillRepoRepository, SkillRepository
+from src.skills.config import load_contributor_profiles, sync_openEuler_skills_repo
 from src.skills.discover_requests import build_configured_discover_requests
 from src.skills.discover_result import (
     build_discover_result_document,
@@ -28,10 +30,7 @@ from src.skills.discover_result import (
     collect_skill_stats,
     save_discover_result_file,
 )
-from src.skills.config import load_contributor_profiles, sync_openEuler_skills_repo
-from src.core.config import DiscoverSchedulerConfig
-from src.core.database import AsyncSessionLocal
-from src.models.repository import ContributorRepository, SkillRepoRepository, SkillRepository
+from src.skills.skill_manager import SkillManager
 
 logger = logging.getLogger(__name__)
 LOG_PREFIX = "[Discover]"
@@ -40,106 +39,40 @@ LOG_PREFIX = "[Discover]"
 # 结果 JSON 的 counters / skill_stats 构建与 <key>_note 说明同样由该模块提供，CLI 与自动调度共用
 
 
-class DiscoverScheduler:
-    """启动即跑一轮、之后定时触发 discover 流程的后台任务。
+class DiscoverScheduler(ChainedTaskRunner):
+    """等待任务链触发信号，每轮执行一次 discover 的后台任务。
 
-    循环结构天然防重入：每轮 run_discover_once 执行完毕后才计算下一个
-    触发点，克隆扫描耗时较长时下一轮自动顺延，不会叠加执行。
+    循环结构天然防重入：上游信号置位后执行一轮 ``run_discover_once``，
+    结束后再置位 ``round_done`` 唤醒下一个任务；信号由 worker 定时任务链
+    每天置位一次，克隆扫描耗时较长时下一轮自动顺延，不会叠加执行。
     """
 
-    def __init__(self, config: DiscoverSchedulerConfig):
+    def __init__(
+        self,
+        config: DiscoverSchedulerConfig,
+        upstream_round_done: asyncio.Event,
+        worker: WorkerConfig | None = None,
+    ):
+        super().__init__(
+            upstream_done=upstream_round_done,
+            worker=worker,
+            logger=logger,
+            log_prefix=LOG_PREFIX,
+        )
         self._config = config
-        self._running = False
-        self._task: asyncio.Task[None] | None = None
-        # 触发时刻时区：与容器 TZ 解耦，start_time 按它解释
-        self._tz = resolve_timezone(config.timezone)
-        # 首轮扫描结束信号：供依赖 discover 首轮完成的后台任务（如 LLM 审核）等待。
-        self.first_round_done = asyncio.Event()
-        # 每轮扫描结束信号：供每轮结束后触发的独立任务（remediation 补齐）等待。
-        # 消费方（RemediationScheduler）处理后 clear，下轮结束再次 set，天然防重入。
-        self.round_done = asyncio.Event()
+        # 结果目录与其它任务共用 worker.result_dir，各任务用不同文件名前缀
+        self._result_dir = worker.result_dir if worker is not None else ""
 
-    def _now(self) -> datetime:
-        """当前时刻（带配置时区），触发点计算统一走这里。"""
-        return now_in(self._tz)
-
-    def _check_start_args(self) -> tuple[int, int]:
-        """校验并解析 start_time，返回 (hour, minute)。"""
-        return parse_hhmm(self._config.start_time)
-
-    async def start(self) -> None:
-        """启动后台调度循环；重复调用幂等。
-
-        启动时会先校验 ``start_time`` 合法，再创建后台任务；首轮扫描由
-        ``_loop`` 立即执行，不等待当日触发点。
-        """
-        if self._running:
-            return
-        self._check_start_args()
-        self._running = True
-        self._task = asyncio.create_task(self._loop())
+    def _on_started(self) -> None:
         logger.info(
-            "%s scheduler started (start_time=%s, timezone=%s)",
-            LOG_PREFIX,
-            self._config.start_time,
-            self._config.timezone,
+            "%s scheduler started (triggered by scheduled task chain)", LOG_PREFIX
         )
 
-    async def stop(self) -> None:
-        """停止调度循环并等待后台任务退出。
+    def _now(self) -> datetime:
+        return now_in(self._tz)
 
-        取消可能落在 ``run_discover_once`` 或两轮之间的 sleep 上；无论哪种，
-        ``_loop`` 的 finally 都会置位首轮完成信号，等待方不会被挂起。
-        """
-        self._running = False
-        if self._task is not None:
-            self._task.cancel()
-            try:
-                await self._task
-            except asyncio.CancelledError:
-                pass
-            self._task = None
-        logger.info("%s scheduler stopped", LOG_PREFIX)
-
-    async def _loop(self) -> None:
-        start = self._check_start_args()
-
-        while self._running:
-            # 启动即跑一轮：重启后立即自愈，不必等下个调度点
-            #（当天触发点已过时原本要等最长 24h）；单轮异常只记录日志。
-            try:
-                await self.run_discover_once()
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                # 单轮整体异常不应终止调度循环，记录后等待下一个调度点
-                logger.exception("%s round failed", LOG_PREFIX)
-            finally:
-                # 首轮（无论成功/异常/被取消）一旦结束即释放等待者；
-                # Event.set 幂等，后续每轮重复设置无副作用。
-                self.first_round_done.set()
-                # 每轮结束同样置位 round_done，唤醒每轮后触发的独立任务
-                #（remediation 补齐，见 src/jobs/remediation_scheduler.py）。
-                self.round_done.set()
-            if not self._running:
-                return
-
-            # 触发时刻按 timezone 解释；每轮执行完毕后才计算下一个触发点，
-            # 克隆扫描耗时较长时下一轮自动顺延
-            now = self._now()
-            next_run = next_daily(now, start)
-            wait_seconds = (next_run - now).total_seconds()
-            logger.info(
-                "%s next round at %s %s (in %.0fs)",
-                LOG_PREFIX,
-                next_run.strftime("%Y-%m-%d %H:%M"),
-                self._tz.key,
-                wait_seconds,
-            )
-            try:
-                await asyncio.sleep(wait_seconds)
-            except asyncio.CancelledError:
-                return
+    async def _run_round(self, deadline: datetime | None) -> dict[str, int]:
+        return await self.run_discover_once()
 
     async def run_discover_once(self) -> dict[str, int]:
         """执行一轮 discover（全部配置仓库），返回分类统计。
@@ -181,7 +114,7 @@ class DiscoverScheduler:
                 catalog_path=repository_path,
             )
             # 先同步隐藏 catalog 中已消失的仓库，再开始扫描新增/更新。
-            # 失败仅记录日志，不阻断本轮扫描（清理属于自愈，非主流程）。
+            # 失败仅记录日志，不阻断本轮扫描（清理属于兜底修复，非主流程）。
             try:
                 removed_repos = await manager.hide_removed_catalog_repos(requests)
                 removed_skills = await manager.hide_removed_catalog_skills(requests)
@@ -303,7 +236,7 @@ class DiscoverScheduler:
                 repo_details=repo_details,
                 skill_stats=skill_stats,
             ),
-            result_dir=self._config.result_dir,
+            result_dir=self._result_dir,
         )
         return counters
 
@@ -357,15 +290,24 @@ class DiscoverScheduler:
         return synced
 
 
-async def start_discover_scheduler() -> DiscoverScheduler | None:
-    """按配置创建并启动 discover 调度器；未启用时返回 None。"""
+async def start_discover_scheduler(
+    upstream_round_done: asyncio.Event | None = None,
+) -> DiscoverScheduler | None:
+    """按配置创建并启动 discover 调度器；未启用或无上游触发源时返回 None。"""
     from src.core.config import get_settings
 
     settings = get_settings()
-    if not settings.discover_scheduler.enabled:
-        logger.info("[Discover] DiscoverScheduler disabled (discover_scheduler.enabled=false)")
+    if not settings.worker.discover.enabled:
+        logger.info("[Discover] DiscoverScheduler disabled (worker.discover.enabled=false)")
+        return None
+    if upstream_round_done is None:
+        logger.info("[Discover] DiscoverScheduler disabled (no upstream trigger)")
         return None
 
-    scheduler = DiscoverScheduler(settings.discover_scheduler)
+    scheduler = DiscoverScheduler(
+        settings.worker.discover,
+        upstream_round_done,
+        worker=settings.worker,
+    )
     await scheduler.start()
     return scheduler

@@ -1,8 +1,10 @@
 """后台定时 LLM 复核调度器（Skill 安全审计误报复核）。
 
-在每天 ``audit_llm_review.start_time`` ~ ``end_time`` 窗口内，分批读取
-``security_audits`` 中尚未复核过的 SkillSpector 风险项，调用 OpenAI 兼容
-接口让模型逐条判定是否为真实风险，剔除误报后重算风险分与等级并回写：
+由 worker 任务链在 license 全量重判后触发（整条链由 ``worker.start_time``
+统一触发），复核任务随上一任务结束后立即开始，最多执行到 ``worker.end_time``：
+分批读取 ``security_audits`` 中尚未复核过的 SkillSpector 风险项，调用
+OpenAI 兼容接口让模型逐条判定是否为真实风险，剔除误报后重算风险分与
+等级并回写：
 
 - ``security_audits.risk_signals`` / ``risk_level``
 - ``security_audits.details.skillspector_report.issues`` / ``risk_assessment``
@@ -27,16 +29,17 @@ from __future__ import annotations
 import asyncio
 import itertools
 import time
-from datetime import datetime, timezone
+from datetime import datetime
 from typing import Any
-from zoneinfo import ZoneInfo
 
 import httpx
 from sqlalchemy import Integer, and_, case, cast, func, literal, or_, select
 from sqlalchemy.dialects.postgresql import JSONPATH
 
-from src.core.config import AuditLLMReviewConfig, get_settings
+from src.core.config import AuditLLMReviewConfig, WorkerConfig, get_settings
 from src.core.database import AsyncSessionLocal
+from src.core.scheduling import now_in, parse_hhmm, resolve_timezone, window_deadline
+from src.jobs.chained_task_runner import ChainedTaskRunner
 from src.models.orm import SecurityAudit, Skill, SkillVersion
 from src.security.audit_review.apply import ReviewApplication
 from src.security.audit_review.context import ContextConfig, FileContentCache
@@ -55,13 +58,6 @@ from src.security.audit_review.persistence import (
     record_failure,
 )
 from src.security.audit_review.prompt import SYSTEM_PROMPT
-from src.core.scheduling import (
-    next_daily,
-    now_in,
-    parse_hhmm,
-    resolve_timezone,
-    resolve_window,
-)
 from src.security.audit_review.queue import _RateLimiter
 from src.security.audit_review.remote_raw import RemoteTokens
 from src.security.audit_review.review import (
@@ -73,33 +69,37 @@ from src.security.audit_review.review import (
 logger = get_logger("scheduler")
 
 
-def _format_target(target: datetime, tz: ZoneInfo) -> str:
-    """把带配置时区的时刻格式化为「窗口时区 + UTC」双基准，便于跨时区排查。"""
-    local = target.astimezone(tz)
-    utc = target.astimezone(timezone.utc)
-    return (
-        f"{local:%Y-%m-%d %H:%M} {local.tzname() or 'local'} "
-        f"(UTC {utc:%Y-%m-%d %H:%M})"
-    )
+class AuditLLMReviewScheduler(ChainedTaskRunner):
+    """每轮由上游完成信号触发，复核未复核审计的后台任务。
 
-
-class AuditLLMReviewScheduler:
-    """每天固定窗口内复核未复核审计的后台任务。
-
-    循环结构天然防重入：一轮 ``run_once`` 结束后才进入下一轮；窗口结束或
-    没有待复核记录时，直接睡到下一个窗口开始。
+    复核任务本身没有独立窗口：上游任务（discover → remediation → license）
+    每轮结束后立即开始，最多执行到 ``worker.end_time``。循环结构天然防重入：
+    上游信号置位后执行一轮 ``run_once``，结束后等待下一次上游信号。
     """
 
     def __init__(
         self,
         config: AuditLLMReviewConfig,
-        remediation_first_round_done: asyncio.Event | None = None,
+        upstream_done: asyncio.Event | None = None,
+        worker: WorkerConfig | None = None,
     ):
         config = _resolve_review_config(config, get_settings())
+        worker = worker or get_settings().worker
+        super().__init__(
+            upstream_done=upstream_done,
+            worker=worker,
+            logger=logger,
+            emit_round_done=False,
+            allow_no_upstream=True,
+            enforce_timeout=False,
+        )
         self._config = config
         self._api_key = config.api_key
-        # 窗口时区独立配置，避免容器 TZ（线上通常为 UTC）影响复核窗口
-        self._tz = resolve_timezone(config.timezone)
+        # 截止时刻时区取 worker.timezone，避免容器 TZ（线上通常为 UTC）影响判断
+        self._timezone = worker.timezone
+        self._tz = resolve_timezone(worker.timezone)
+        # 结果目录由 worker 统一配置，各任务以不同前缀写入同一目录
+        self._result_dir = worker.result_dir
         self._context_config = ContextConfig(
             mode=config.context_mode,
             window_lines=config.window_lines,
@@ -123,45 +123,40 @@ class AuditLLMReviewScheduler:
             gitee=config.gitee_token,
         )
         self._file_cache = FileContentCache(config.context_cache_max_bytes)
-        self._running = False
-        self._task: asyncio.Task[None] | None = None
-        # 上游补齐（remediation）首轮完成信号：复核开始前等待，避免与 discover
-        # 首轮扫描及衍生字段补齐并发；无上游时为 None，直接开始。
-        self._remediation_first_round_done = remediation_first_round_done
 
     # ------------------------------------------------------------------
     # 生命周期
     # ------------------------------------------------------------------
 
     def _now(self) -> datetime:
-        """当前时刻（带窗口时区）；窗口与 deadline 判断统一走这里。"""
+        """当前时刻（带 worker.timezone）；截止判断统一走这里。"""
         return now_in(self._tz)
 
-    def _check_window_args(self) -> tuple[tuple[int, int], tuple[int, int]]:
-        start = parse_hhmm(self._config.start_time)
-        end = parse_hhmm(self._config.end_time)
-        if start >= end:
-            raise ValueError(
-                "audit_llm_review.start_time must be earlier than end_time, "
-                f"got {self._config.start_time!r} - {self._config.end_time!r}"
-            )
-        return start, end
+    def _check_end_arg(self) -> tuple[int, int]:
+        """校验并解析 worker.end_time，返回 (hour, minute)。"""
+        return parse_hhmm(self._end_time)
 
-    async def start(self) -> None:
-        if self._running:
-            return
-        self._check_window_args()
-        self._running = True
-        self._task = asyncio.create_task(self._loop())
+    def _deadline(self, end: tuple[int, int]) -> datetime | None:
+        """把 ``worker.end_time`` 解释为本次复核的截止时刻。
+
+        截止时刻取当前任务窗口的结束（``end <= start`` 时为次日 ``end``）；
+        若触发时已过该时刻，返回 None，本轮跳过，与其它任务共用同一条
+        worker 级截止时间。
+        """
+        now = self._now()
+        end_at = window_deadline(now, self._start, end)
+        return end_at if end_at > now else None
+
+    def _on_started(self) -> None:
         logger.info(
-            "scheduler started (window=%s-%s %s, model=%s, concurrency=%d, "
+            "scheduler started (triggered by worker chain, deadline=%s %s, "
+            "model=%s, concurrency=%d, "
             "max_findings_per_audit=%d, context_mode=%s, rpm=%d, tpm=%d, "
             "min_confidence=%.2f, min_false_positive_confidence=%.2f/%.2f, "
             "max_attempts=%d, slow_llm=%.0fs, repo_cache_root=%s, "
             "remote_fetch=%s, result_dir=%s)",
-            self._config.start_time,
-            self._config.end_time,
-            self._config.timezone,
+            self._end_time,
+            self._timezone,
             self._config.model,
             self._config.concurrency,
             self._config.max_findings_per_audit,
@@ -175,83 +170,33 @@ class AuditLLMReviewScheduler:
             self._config.slow_llm_seconds,
             self._config.repo_cache_root,
             self._config.remote_fetch_enabled,
-            self._config.result_dir or "<storage.local_path/logs>",
+            self._result_dir or "<storage.local_path/logs>",
         )
 
-    async def stop(self) -> None:
-        self._running = False
-        if self._task is not None:
-            self._task.cancel()
-            try:
-                await self._task
-            except asyncio.CancelledError:
-                pass
-            self._task = None
+    def _on_stopped(self) -> None:
         logger.info("scheduler stopped")
 
-    async def _loop(self) -> None:
-        start, end = self._check_window_args()
-        # 等待上游补齐（remediation）首轮完成后才开始复核，避免与 discover 首轮
-        # 扫描及衍生字段补齐并发；与 remediation 等待 discover round_done 同一种
-        # 「构造注入上游信号、循环内自行等待」的方式。
-        if self._remediation_first_round_done is not None:
-            await self._remediation_first_round_done.wait()
-        while self._running:
-            now = self._now()
-            window = resolve_window(now, start, end)
-            if window is None:
-                target = next_daily(now, start)
-                logger.info(
-                    "Next review window starts at %s (in %.0fs)",
-                    _format_target(target, self._tz),
-                    max(0.0, (target - now).total_seconds()),
-                )
-                await self._sleep_until(target)
-                continue
+    async def _run_round(self, deadline: datetime | None) -> dict[str, Any]:
+        stats = await self.run_once(deadline=deadline)
+        if stats.get("stopped") == "no_credentials":
+            logger.warning(
+                "review skipped: audit_llm_review.base_url/api_key is not configured"
+            )
+        return stats
 
-            _, end_at = window
-            try:
-                stats = await self.run_once(deadline=end_at)
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                # 数据库等非模型侧异常：窗口内稍后重试，不直接放弃整晚
-                logger.exception("Scheduled review run failed")
-                await asyncio.sleep(60)
-                continue
+    async def _on_round_error(self, exc: Exception) -> None:
+        # 数据库等非模型侧异常：隔离本轮，下一次任务链触发时重试。
+        logger.exception("Scheduled review run failed", exc_info=exc)
 
-            if stats.get("stopped") == "no_credentials":
-                # 配置缺失时不空转：直接睡到下一个窗口（配置在进程启动时读取）
-                target = next_daily(self._now(), start)
-                logger.info(
-                    "Next review window starts at %s",
-                    _format_target(target, self._tz),
-                )
-                await self._sleep_until(target)
-                continue
-            if stats.get("stopped") in {"deadline", "no_work", "error"}:
-                target = next_daily(self._now(), start)
-                logger.info(
-                    "Next review window starts at %s",
-                    _format_target(target, self._tz),
-                )
-                await self._sleep_until(target)
-                continue
-            await asyncio.sleep(60)
-
-    async def _sleep_until(self, target: datetime) -> None:
-        while self._running:
-            remaining = (target - self._now()).total_seconds()
-            if remaining <= 0:
-                return
-            await asyncio.sleep(min(remaining, 3600.0))
+    def _log_past_deadline(self) -> None:
+        logger.info("review skipped: past worker.end_time=%s", self._end_time)
 
     # ------------------------------------------------------------------
     # 单轮执行
     # ------------------------------------------------------------------
 
     async def run_once(self, deadline: datetime | None = None) -> dict[str, Any]:
-        """处理待复核审计直到窗口结束或没有待复核记录。"""
+        """处理待复核审计直到 worker.end_time 或没有待复核记录。"""
         config = self._config
         if not config.base_url or not self._api_key:
             logger.warning("skipped: audit_llm_review.base_url/api_key is not configured")
@@ -263,10 +208,21 @@ class AuditLLMReviewScheduler:
                 "stopped": "no_credentials",
             }
 
-        # run_id 与窗口同一时区，日志里看到的批次时间即北京时间
-        run_id = self._now().strftime("%Y%m%d-%H%M%S")
+        # run_id 与实际开始时间同一时区，日志里看到的批次时间即北京时间
+        started_at = self._now()
+        run_id = started_at.strftime("%Y%m%d-%H%M%S")
         run_token = set_run_id(run_id)
-        stats = RunStats(run_id=run_id, config=config)
+        stats = RunStats(
+            run_id=run_id,
+            config=config,
+            timezone=self._timezone,
+            window={
+                # 复核实际开始时刻（Worker 触发链起点见 start_time 不再代表复核开始）
+                "start_time": started_at.strftime("%H:%M"),
+                "end_time": self._end_time,
+                "timezone": self._timezone,
+            },
+        )
         run_started = time.monotonic()
         limiter = _RateLimiter(
             rpm=config.rpm,
@@ -289,12 +245,12 @@ class AuditLLMReviewScheduler:
         sequence = itertools.count(1)
 
         logger.info(
-            "run started: id=%s window=%s-%s %s model=%s concurrency=%d "
+            "run started: id=%s window=%s~%s %s model=%s concurrency=%d "
             "max_findings_per_audit=%d context_mode=%s",
             run_id,
-            config.start_time,
-            config.end_time,
-            config.timezone,
+            started_at.strftime("%H:%M"),
+            self._end_time,
+            self._timezone,
             config.model,
             config.concurrency,
             config.max_findings_per_audit,
@@ -478,7 +434,11 @@ class AuditLLMReviewScheduler:
         result_path = None
         try:
             document = stats.document()
-            result_path = await asyncio.to_thread(save_run_result, document, self._config)
+            result_path = await asyncio.to_thread(
+                save_run_result,
+                document,
+                self._result_dir,
+            )
         except Exception:
             # 结果文件失败只记录，不影响本轮已完成的数据回写
             logger.exception("failed to save run result")
@@ -644,6 +604,7 @@ class AuditLLMReviewScheduler:
     ) -> dict[str, Any]:
         return build_partial_meta(
             self._config,
+            timezone=self._timezone,
             issues_count=issues_count,
             reviewed_count=reviewed_count,
             false_positive_indices=false_positive_indices,
@@ -716,11 +677,11 @@ class AuditLLMReviewScheduler:
             context_mode=self._config.context_mode,
             context_stats=context_stats,
             reviewed_count=reviewed_count,
-            timezone=self._config.timezone,
+            timezone=self._timezone,
         )
 
     async def _mark_skipped(self, audit_id: Any, reason: str) -> None:
-        await mark_skipped(audit_id, reason, timezone=self._config.timezone)
+        await mark_skipped(audit_id, reason, timezone=self._timezone)
 
 
 def _resolve_review_config(
@@ -731,7 +692,7 @@ def _resolve_review_config(
 
     复核任务默认跟随 ``model.providers`` 当前 provider（默认 siliconflow /
     Qwen3.5-4B），避免与主模型配置重复；审计专用值仍可通过
-    ``AUDIT_LLM_REVIEW__MODEL / __BASE_URL / __API_KEY`` 覆盖。
+    ``WORKER__AUDIT_LLM_REVIEW__MODEL / __BASE_URL / __API_KEY`` 覆盖。
     """
     model = getattr(settings, "model", None)
     if model is None:
@@ -748,24 +709,24 @@ def _resolve_review_config(
 
 
 async def start_audit_llm_review_scheduler(
-    remediation_scheduler: Any | None = None,
+    upstream_done: asyncio.Event | None = None,
 ) -> AuditLLMReviewScheduler | None:
     """按配置创建并启动 LLM 复核调度器；未启用时返回 None。
 
-    ``remediation_scheduler`` 提供上游补齐首轮完成信号；传入时复核会等其首轮
-    完成后才开始（无上游时立即开始），与 remediation 等待 discover round_done
-    保持同一种「构造注入上游信号」的方式。
+    ``upstream_done`` 是任务链上游每轮完成信号（worker 按 license → remediation
+    → discover → 定时任务链顺序选择可用者）；上游每轮结束后立即触发一轮复核，
+    最多执行到 ``worker.end_time``，None 时只执行一轮。与下游任务等待上游
+    round_done 保持同一种「构造注入上游信号」的方式。
     """
     settings = get_settings()
-    config = settings.audit_llm_review
+    config = settings.worker.audit_llm_review
     if not config.enabled:
-        logger.info("disabled (audit_llm_review.enabled=false)")
+        logger.info("disabled (worker.audit_llm_review.enabled=false)")
         return None
-    remediation_first_round_done = (
-        remediation_scheduler.first_round_done
-        if remediation_scheduler is not None
-        else None
+    scheduler = AuditLLMReviewScheduler(
+        config,
+        upstream_done=upstream_done,
+        worker=settings.worker,
     )
-    scheduler = AuditLLMReviewScheduler(config, remediation_first_round_done=remediation_first_round_done)
     await scheduler.start()
     return scheduler

@@ -137,7 +137,7 @@ class SkillRepoRepository:
 
         可见性规则与 ``count_skills`` / ``get_contributor_skills`` / 扫描写入的
         ``unique_skill_count`` 一致（字段完备 is_complete 且未下架
-        is_soft_deleted=false），与扫描写入和贡献者统计同口径，不会在扫描与自愈
+        is_soft_deleted=false），与扫描写入和贡献者统计同口径，不会在扫描与统计重算
         之间互相翻转。仅更新当前值不等于聚合值的行，天然幂等。
         """
         skill_count = (
@@ -1574,8 +1574,8 @@ class ContributorRepository:
 
         可见性规则与 ``count_skills`` / ``get_contributor_skills`` 一致
         （字段完备 is_complete 且未下架 is_soft_deleted=false），与扫描 upsert 时的
-        聚合口径相同，不会在扫描与自愈之间来回翻转。仅更新当前值不等于
-        聚合值的行，天然幂等；用于扫描落库后的统计自愈（手工删数据、历史漂移等）。
+        聚合口径相同，不会在扫描与统计重算之间来回翻转。仅更新当前值不等于
+        聚合值的行，天然幂等；用于扫描落库后的统计重算（手工删数据、历史漂移等）。
         """
         visible_count = (
             select(func.count(Skill.id))

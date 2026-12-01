@@ -15,4 +15,4 @@ LOG_PREFIX = "[Migration]"
 async def run_migration() -> None:
     """API/worker 启动时调用的迁移入口。
     """
-    logger.info("%s 当前无迁移任务）", LOG_PREFIX)
+    logger.info("%s 当前无迁移任务", LOG_PREFIX)
