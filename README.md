@@ -75,11 +75,11 @@ docker compose -f compose.yaml exec api alembic upgrade head
 
 ## 架构
 
-默认 Docker Compose 部署由 `web`、`api`、`worker`、`embedding`、`db` 和 `skillspector` 六个服务组成。其中 `api` 是纯无状态的 Web 服务，后台任务（discover 调度、LLM 审核、数据补齐、安全采集）全部由独立的 `worker` 单副本承载；`worker` 复用 `deploy/api/Dockerfile` 镜像、仅替换启动命令。
+默认 Docker Compose 部署由 `web`、`api`、`worker`、`embedding`、`db` 和 `skillspector` 六个服务组成。其中 `api` 是纯无状态的 Web 服务，后台任务（discover 调度、LLM 复核、数据补齐、安全采集）全部由独立的 `worker` 单副本承载；`worker` 复用 `deploy/api/Dockerfile` 镜像、仅替换启动命令。
 
 - `web`：提供 Vue 构建产物，并把 `/api/` 请求转发给 `api`
 - `api`：无状态的 Web 服务，提供搜索、详情、版本、分类和安全检测等接口
-- `worker`：单副本后台服务（复用 `api` 镜像），承载 discover 调度、LLM 审核、数据补齐与安全采集等后台任务
+- `worker`：单副本后台服务（复用 `api` 镜像），承载 discover 调度、LLM 复核、数据补齐与安全采集等后台任务
 - `embedding`：为中文语义检索生成向量，供 `api` 与 `worker` 调用
 - `db`：使用 PostgreSQL + pgvector 保存业务数据和向量列
 - `skillspector`：Jenkins + SkillSpector 安全审计服务
@@ -91,7 +91,7 @@ flowchart LR
     subgraph Compose["Docker Compose / skillhub-network"]
         Web["web<br/>Nginx :80<br/>映射宿主机 8080"]
         API["api<br/>FastAPI + Uvicorn :8081<br/>映射宿主机 8081"]
-        Worker["worker<br/>后台任务: discover/审核/补齐/安全采集<br/>复用 api 镜像、单副本、无端口"]
+        Worker["worker<br/>后台任务: discover/复核/补齐/安全采集<br/>复用 api 镜像、单副本、无端口"]
         Embedding["embedding<br/>Embedding Service :8082<br/>模型: BAAI/bge-base-zh-v1.5"]
         DB["db<br/>PostgreSQL + pgvector :5432"]
         SkillData[("/opt/wittyhub<br/>bind mount")]
@@ -108,7 +108,7 @@ flowchart LR
     API -->|"生成或查询 embedding"| Embedding
     API -->|"本地文件存储"| SkillData
     API -.->|"按需触发安全审计"| SkillSpector
-    Worker -->|"discover / 审核 / 补齐 读写"| DB
+    Worker -->|"discover / 复核 / 补齐 读写"| DB
     Worker -->|"embedding 回填"| Embedding
     Worker -->|"本地文件存储"| SkillData
     Worker -.->|"安全采集 collector"| SkillSpector

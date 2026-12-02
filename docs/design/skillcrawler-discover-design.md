@@ -27,13 +27,14 @@ python skillcrawler/main.py discover
 ```
 > 命令用法、参数和示例见 [`skillcrawler/README.md`](../../skillcrawler/README.md)。
 
-## `discover_scheduler` 定时任务
-独立worker服务内置 `discover_scheduler` 定时任务，每天固定触发一轮 discover。
+## worker 任务链中的 discover
+独立 worker 服务内置 discover 任务，由 worker 定时任务链触发（启动立即一轮 + 每天
+`worker.start_time`），每轮结束后驱动链上的 remediation / license / audit。
 
 ```mermaid
 flowchart TD
     A1["入口1: CLI 命令<br/>skillcrawler/main.py discover"] --> B{解析 discover 参数}
-    A2["入口2: 后台自动调度<br/>discover_scheduler 定时任务"] --> S["同步 openEuler-skills 仓库到本地<br/>（全量与使用--url参数都会先同步）"]
+    A2["入口2: worker 定时任务链<br/>触发 discover"] --> S["同步 openEuler-skills 仓库到本地<br/>（全量与使用--url参数都会先同步）"]
 
     B --> S
     S -->|"全量（包括-p参数）/ "| C1
@@ -96,7 +97,7 @@ flowchart TD
 | `src/ai/category_classifier.py` | Category 规则和模型调用 |
 | `src/models/repository.py` | Skills、SkillVersions、SecurityAudit 持久化 |
 | `src/security/detector.py` | Jenkins 客户端和后台报告 collector |
-| `src/jobs/worker.py` | 独立 worker 进程中启动/停止 discover、LLM 审核与 collector |
+| `src/jobs/worker.py` | 独立 worker 进程中启动/停止 discover、LLM 复核与 collector |
 
 ## 1.2 SkillManager 调用链
 
@@ -187,15 +188,16 @@ owner 的三种贡献。配置格式以 openEuler-skills 仓库的真实 `skill.
 - `<path-to-skill.yaml>` 路径先当作本地文件直接解析；如果是相对路径，就拼到openEuler-skills仓库根目录（由`-r` 指定，或未指定时默认路径）
 - 文件名必须恰好是`skill.yaml` 且位于三个平台分组之下，否则抛 `ValueError`
 
-### 2.1.2 后台`discover_scheduler` 任务触发  
-独立 worker 进程内置的 `discover_scheduler` 定时任务（每天固定时刻 + 服务启动首轮）,
+### 2.1.2 后台任务链中的 discover 触发
+独立 worker 进程内置的 discover 任务由定时任务链触发（服务启动立即一轮 + 每天
+`worker.start_time`，按 `worker.timezone` 解释），
 与 CLI 共用同一 `build_configured_discover_requests` /`discover_configured_skill_repository` 执行路径。  
 
 ### 2.1.3 discover扫描结束
 discover扫描结束后，采集 skill 级统计（`_collect_skill_stats_safe()`），并写入
 `discover-<时间戳>.json` 结果文件。
 
-后台 `discover_scheduler` 按配置时刻触发下一轮扫描。
+后台 discover 由 worker 定时任务链按 `worker.start_time` 触发下一轮扫描。
 
 ## 2.2 贡献方式一：`skill_repos` 整仓贡献
 
@@ -830,7 +832,7 @@ skill 立即拥有 `license` 与 `license_compliant`。增量判定**只标记�
 flowchart TD
     A[整仓预加载已有 Skills 和 SkillVersions] --> B{category_cache 有结果?}
     B -->|是| D[复用数据库或本轮 category]
-    B -->|否| E{DeepSeek 分类器可用?}
+    B -->|否| E{LLM 分类器可用?}
     E -->|否| F[使用 SKILL.md metadata.category]
     E -->|是| G{metadata.category 合法?}
     G -->|是| H[直接使用 metadata category]
@@ -1092,7 +1094,7 @@ skill仓库扫描结果：
 
 ## 10.1 每轮结果文件输出
 
-自动调度每轮结束把结果写入 `result_dir`（默认 `<storage.local_path>/logs`）下的
+自动调度每轮结束把结果写入 `worker.result_dir`（默认 `<storage.local_path>/logs`）下的
 `discover-<时间戳>.json`，结构如下（实现见 [`src/jobs/discover_scheduler.py`](../../src/jobs/discover_scheduler.py)）：
 
 | 字段 | 说明 |
@@ -1136,7 +1138,7 @@ skill仓库扫描结果：
 |---|---|
 | `total` | skills 表 Skill 总数 |
 | `indexed` | 已建 embedding 的 Skill 数（不论是否已审计） |
-| `missing` | 已审计但 embedding 缺失的 Skill 数（**索引创建失败**，等下轮 discover 结束后的补齐自愈） |
+| `missing` | 已审计但 embedding 缺失的 Skill 数（**索引创建失败**，等下轮 discover 结束后的下轮补齐） |
 | `not_required` | 未审计且未建索引（`risk_score` 与 `embedding` 均为空）的 Skill 数，暂不建索引属预期状态 |
 
 # 11. 删除与统计值重算

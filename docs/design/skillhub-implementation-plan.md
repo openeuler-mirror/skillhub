@@ -595,7 +595,7 @@ volumes:
 
 环境变量 `WITTYHUB_CONFIG` 指向配置文件路径；PostgreSQL、AI、模型、爬虫等配置均可通过 `SECTION__FIELD` 形式覆盖，例如 `POSTGRES__HOST=db`。
 
-此外，后台任务与 LLM/安全相关配置也集中在 `config.yaml`：`model.providers`（deepseek/siliconflow）供分类/翻译/LLM 复核调用，`discover_scheduler`、`audit_llm_review` 控制 worker 承载的定时任务，`license_check` 控制 discover 扫描内的 license 增量判定。
+此外，后台任务与 LLM/安全相关配置也集中在 `config.yaml`：`model.providers`（deepseek/siliconflow）供分类/翻译/LLM 复核调用，`worker.discover` / `worker.remediation` / `worker.license_relicensing` / `worker.audit_llm_review` 控制 worker 任务链（discover → remediation → license 全量重判 → audit），`license_check` 控制 discover 扫描内的 license 增量判定。（现状：worker 已改为顺序任务链，所有开关集中到 `worker` 段，不再使用顶层 `discover_scheduler` / `audit_llm_review` 配置段。）
 
 license 相关说明：
 
@@ -604,7 +604,7 @@ license 相关说明：
   `license_compliant`（1/0/NULL）字段；
 - `license_compliant` 参与完备性判定（`0` 判为不合规视为不完备，从列表/搜索/统计
   口径排除；`1`/`NULL` 不拦截），`license` 仅作元数据记录；
-- license 由 remediation 全量重判覆盖刷新（keyset 分页遍历全部行，覆盖写回三态）。
+- license 由 worker 任务链的 license 全量重判覆盖刷新（keyset 分页遍历全部行，覆盖写回三态）。
 
 #### 4.3.7 一键部署
 

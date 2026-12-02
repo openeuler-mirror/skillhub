@@ -57,7 +57,7 @@ skill_manager.py : discover_skill_repository()
   未评分记录补审计（src/jobs/remediation/security.py，原 _retry_unscored_security_audits）
     │  每轮 discover 末尾与 API 侧低频补齐循环执行，全局扫描
     │  risk_score 为 NULL 且无在途异步审计的 skills/skill_versions 行
-    ├── 逐条重新触发 Skillspector（自愈上次失败的审计）
+    ├── 逐条重新触发 Skillspector（重跑上次失败的审计）
     │   （触发实现与扫描路径共用 src.security.audit_trigger.trigger_existing_skill_audit）
     ├── 成功 → 写 extra_metadata.security_audit + upsert security_audits
     │          保持 risk_score=NULL，等待 collector 回填
@@ -157,16 +157,17 @@ flowchart TD
     F -->|HTTP 404| I
 ```
 
-collector 不属于 `python skillcrawler/main.py discover` 进程。discover 退出后，只要 API 正常运行，collector 仍可继续收集报告。
+collector 不属于 `python skillcrawler/main.py discover` 进程。discover 退出后，只要 worker 进程仍在运行，collector 就继续收集报告。
 
-启动: `src/security/detector.py` → `start_skillspector_collector()`（内部自行导入 `AsyncSessionLocal`），由 `src/api/main.py` lifespan 调用。
+启动: `src/security/detector.py` → `start_skillspector_collector()`（内部自行导入 `AsyncSessionLocal`），由 `src/jobs/worker.py` 的 `_run_background_tasks` 在 `security.enable_audit=true` 时启动。
 
-### 3.3 后台定时 LLM 复核（误报剔除）
+### 3.3 后台 LLM 复核（误报剔除）
 
-已入库的 SkillSpector 报告可能仍包含大量静态误报。新增的后台任务在每天
-`audit_llm_review.start_time` ~ `end_time`（默认 01:00-08:00，按
-`audit_llm_review.timezone` 解释，默认 `Asia/Shanghai`，与容器 TZ 解耦）窗口内，
-分批对**尚未复核**的审计做 LLM 二次判定：
+已入库的 SkillSpector 报告可能仍包含大量静态误报。新增的后台任务由 worker
+任务链在 license 全量重判后触发，随上一任务结束立即分批对**尚未复核**的审计做
+LLM 二次判定；复核任务没有独立窗口，与其它任务一样受整条任务链的
+`worker.end_time`（默认 08:00，按 `worker.timezone` 解释，默认 `Asia/Shanghai`，
+与容器 TZ 解耦）截止，触发时已过截止则跳过本轮：
 
 ```
 AuditLLMReviewScheduler（src/jobs/audit_llm_review_scheduler.py）
@@ -183,8 +184,8 @@ AuditLLMReviewScheduler（src/jobs/audit_llm_review_scheduler.py）
   │     超出部分写 details.llm_review.status=partial + reviewed_count 游标，
   │     下次继续；单个 pass 内用
   │     community_priority/risk_rank/issue_count/audited_at/id keyset 游标
-  │     保证每条审计只处理一次，超大审计不会挤占其他审计。一个 pass 扫完后若窗口
-  │     未结束且仍有剩余，立即重置游标开始下一个 pass（round-robin），
+  │     保证每条审计只处理一次，超大审计不会挤占其他审计。一个 pass 扫完后若
+  │     截止时刻未到且仍有剩余，立即重置游标开始下一个 pass（round-robin），
   │     因此队列空闲时同一条超大审计当晚可连续推进多个 200 条
   ├── 每 max_findings_per_call 条一批调用 OpenAI 兼容接口
   │     （默认硅基流动 Qwen/Qwen3.5-4B，temperature=0，关闭 thinking）
@@ -251,11 +252,11 @@ AuditLLMReviewScheduler（src/jobs/audit_llm_review_scheduler.py）
   `context_version` / `context_mode` / `context_blocks_*` / `context_sources_*`。
   partial 记录在 context_version 升级后从头复核，避免旧游标错位。
 
-配置见 `config.yaml` 的 `audit_llm_review` 段：`start_time` / `end_time` /
-`timezone` 控制窗口，`model` / `base_url` / `api_key`
+配置见 `config.yaml` 的 `worker.audit_llm_review` 段：`enabled` 为开关，
+复核截止时刻由 `worker.end_time`（及 `worker.timezone`）控制，`model` / `base_url` / `api_key`
 留空时复用 `model.providers` 当前 provider（默认 siliconflow / Qwen3.5-4B），
 与分类、翻译共用同一份凭据；需要为复核单独指定模型或 Key 时再通过
-`AUDIT_LLM_REVIEW__MODEL` / `__BASE_URL` / `__API_KEY` 覆盖；全部为空时任务
+`WORKER__AUDIT_LLM_REVIEW__MODEL` / `__BASE_URL` / `__API_KEY` 覆盖；全部为空时任务
 自动跳过。请求体复用 `src/ai/llm.build_chat_payload`，仅额外开启
 `response_format=json_object`。
 
@@ -269,8 +270,8 @@ AuditLLMReviewScheduler（src/jobs/audit_llm_review_scheduler.py）
 
 | 阶段 | 日志字段 | 级别 |
 |------|----------|------|
-| 启动 | `scheduler started (window=01:00-08:00 Asia/Shanghai, model=..., concurrency=..., max_findings_per_audit=..., context_mode=..., rpm/tpm, min_confidence, min_false_positive_confidence(_high), max_attempts, repo_cache_root, remote_fetch, result_dir)` | INFO |
-| 轮次开始 | `run started: id=<run_id> window=<start>-<end> <tz> model=... concurrency=... max_findings_per_audit=... context_mode=...` | INFO |
+| 启动 | `scheduler started (triggered by worker chain, deadline=08:00 Asia/Shanghai, model=..., concurrency=..., max_findings_per_audit=..., context_mode=..., rpm/tpm, min_confidence, min_false_positive_confidence(_high), max_attempts, repo_cache_root, remote_fetch, result_dir)` | INFO |
+| 轮次开始 | `run started: id=<run_id> deadline=<end> <tz> model=... concurrency=... max_findings_per_audit=... context_mode=...` | INFO |
 | 单条开始 | `[i] reviewing audit=<id> skill=<skill_id> name=<name> level=<risk_level>` | INFO |
 | 单条结束 | `audit=<id> outcome=<reviewed\|partial\|failed\|skipped> skill=... name=... issues=<n> reviewed=<n> confirmed=<n> false_positive=<n> low_confidence=<n> score=<before>-><after> level=<before>-><after> duration=<s> context=<cache\|remote\|snippet> llm_calls=<n> retries=<n> tokens~<n>` | INFO |
 | 轮次进度 | `progress: reviewed=... partial=... failed=... skipped=... rate_limit_wait=<s> elapsed=<s>`，每处理一页输出一次 | INFO |
@@ -296,14 +297,13 @@ AuditLLMReviewScheduler（src/jobs/audit_llm_review_scheduler.py）
 每轮 `run_once` 结束后（`no_work` / `deadline` / `error` 均会落盘）异步写入：
 
 ```
-<audit_llm_review.result_dir>/audit-review-<YYYYmmdd-HHMMSS>.json
+<worker.result_dir>/audit-review-<YYYYmmdd-HHMMSS>.json
 ```
 
-`result_dir` 留空时写到 `<storage.local_path>/logs`（与 api.log 同目录），
-**不跟随** `discover_scheduler.result_dir`。保留策略由 `result_keep_days`
-（默认 30 天）和 `result_max_files`（默认 200 份）控制，按 mtime 倒序清理，
-`0` 表示关闭对应维度。进程取消（shutdown）时不落盘；落盘失败只记录 warning，
-不影响已经完成的数据回写。
+`worker.result_dir` 留空时写到 `<storage.local_path>/logs`（与 api.log 同目录），
+所有 worker 任务共用该目录、以文件名前缀区分。历史文件由 `worker.result_keep_days`
+（默认 30 天）按日期目录统一清理，`0` 表示不限制。进程取消（shutdown）时不落盘；
+落盘失败只记录 warning，不影响已经完成的数据回写。
 
 文档结构：
 
@@ -312,7 +312,7 @@ AuditLLMReviewScheduler（src/jobs/audit_llm_review_scheduler.py）
 | `run_id` | 轮次标识，与日志中的 `run=<id>` 一致 |
 | `started_at` / `finished_at` / `duration_seconds` | 轮次起止时间与耗时 |
 | `stopped` | 结束原因：`no_work` / `deadline` / `error` |
-| `window` | `start_time` / `end_time` / `timezone` |
+| `window` | `start_time`（复核实际开始）/ `end_time`（任务链截止）/ `timezone` |
 | `model` | 模型名、base_url、context_mode、并发、rpm/tpm、单批/单条命中上限、max_attempts、置信度门槛 |
 | `counters` | `reviewed` / `partial` / `failed` / `skipped` / `total`，每个字段旁附 `<key>_note` 说明 |
 | `avg_seconds_per_audit` / `slowest_audits` | 平均单条耗时与最慢 3 条（audit_id、命中数、耗时） |
@@ -401,7 +401,7 @@ src/models/repository.py
   ├── SkillRepoRepository         ← skill_repos 表 CRUD
   └── SecurityAuditRepository     ← security_audits 表 CRUD
 
-src/api/main.py                   ← lifespan 调用 start_skillspector_collector()
+src/jobs/worker.py                ← 后台任务入口，启动采集器与任务链
 ```
 
 ---
@@ -1000,7 +1000,8 @@ SC4 模块实时查询 [OSV.dev](https://osv.dev) 检查依赖包已知 CVE：
 | `skillspector_rpm` / `skillspector_tpm` / `skillspector_max_output_tokens` | `SKILLSPECTOR_RPM` / `SKILLSPECTOR_TPM` / `SKILLSPECTOR_MAX_OUTPUT_TOKENS` | 客户端限流与单次输出预算 |
 | `skillspector_disable_thinking` / `skillspector_log_level` | `SKILLSPECTOR_DISABLE_THINKING` / `SKILLSPECTOR_LOG_LEVEL` | 关闭模型思考模式、设置容器日志级别 |
 | `skillspector_max_concurrency` / `skillspector_batch_timeout` / `skillspector_llm_timeout` / `skillspector_llm_budget_seconds` | `SKILLSPECTOR_MAX_CONCURRENCY` / `SKILLSPECTOR_BATCH_TIMEOUT` / `SKILLSPECTOR_LLM_TIMEOUT` / `SKILLSPECTOR_LLM_BUDGET_SECONDS` | 并发数、批次/单次请求超时与 LLM 复核总时长预算 |
-| `audit_llm_review.*` | `AUDIT_LLM_REVIEW__*` | 后台定时 LLM 复核（见 3.3）：开关、时间窗口、模型、并发、单条审计复核上限、限流等 |
+| `worker.start_time` / `worker.end_time` / `worker.timezone` | `WORKER__START_TIME` / `WORKER__END_TIME` / `WORKER__TIMEZONE` | 任务链统一触发时刻与整条任务链截止时刻（见 3.3） |
+| `worker.audit_llm_review.*` | `WORKER__AUDIT_LLM_REVIEW__*` | 后台任务链中的 LLM 复核（见 3.3）：开关、模型、并发、单条审计复核上限、限流等 |
 
 ---
 
@@ -1015,7 +1016,7 @@ SC4 模块实时查询 [OSV.dev](https://osv.dev) 检查依赖包已知 CVE：
 | 5 | **异步优先** | 批量场景用 `async_mode`，后台 `SkillspectorCollector` 每 30s 轮询回写 |
 | 6 | **评分体系统一** | 全部使用 NVIDIA SkillSpector 原生风险分（0–100，高分=危险），包括直接扫描和降级回退 |
 | 7 | **内容寻址复用** | 以目录级 tree hash 为 key：跨轮次（DB 记录）和同轮扫描内（security_cache）复用审计结果，内容未变的版本不重复提交 Jenkins |
-| 8 | **失败自愈** | 未拿到评分（risk_score=NULL）的记录由统一补齐（`src/jobs/remediation/__init__.py`）全局扫描重提审计：每轮 discover 末尾与 API 侧低频补齐循环（启动即补、每小时一轮）各补一轮，不再受限于"仓库 commit 未变"分支；失败的审计结果不进缓存，避免失败被继承；缓存复用产生的多行 pending 按各自 audit.id 独立回填（见 3.1/3.2） |
+| 8 | **失败重跑** | 未拿到评分（risk_score=NULL）的记录由统一补齐（`src/jobs/remediation/__init__.py`）全局扫描重提审计：每轮 discover 末尾与 API 侧低频补齐循环（启动即补、每小时一轮）各补一轮，不再受限于"仓库 commit 未变"分支；失败的审计结果不进缓存，避免失败被继承；缓存复用产生的多行 pending 按各自 audit.id 独立回填（见 3.1/3.2） |
 | 9 | **容器只读解耦** | 爬虫宿主机负责 blob 物化（partial clone 懒拉取），skillspector 容器只读挂载缓存、无网络依赖，两侧职责隔离 |
 | 10 | **未评分不曝光** | 字段未完备（`is_complete` 为 false，如 `risk_score` 或 `category` 缺失、或 `license_compliant` 判为不合规 0）或已下架（`is_soft_deleted` 为 true）的技能在搜索/列表查询中全局排除，用户不会看到未审计内容 |
 
