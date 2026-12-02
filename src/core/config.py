@@ -138,8 +138,14 @@ class DiscoverSchedulerConfig(BaseModel):
 
     任务链的第一个任务，由统一时钟（``worker.start_time``）触发，每轮扫描
     仓库并落库，含扫描内的 license 增量判定。
+
+    ``platforms`` 限制本轮扫描的 catalog 平台渠道（``personal`` /
+    ``community`` / ``enterprise`` 的子集）；``None`` 或空列表表示不限制，
+    扫描全部渠道。轻量测试 worker 时可用
+    ``WORKER__DISCOVER__PLATFORMS=personal`` 只跑 personal，避免全量拉取。
     """
     enabled: bool = True
+    platforms: list[str] | None = None
 
 
 class RemediationSchedulerConfig(BaseModel):
@@ -430,7 +436,11 @@ def _apply_env_overrides(data: dict[str, Any]) -> None:
                 child = {}
                 section_data[part] = child
             section_data = child
-        section_data[parts[-1]] = _parse_env_value(value, key=parts[-1])
+        leaf = parts[-1]
+        if leaf == "platforms":
+            section_data[leaf] = _parse_env_list_value(value)
+        else:
+            section_data[leaf] = _parse_env_value(value, key=leaf)
 
 
 _HHMM_PATTERN = re.compile(r"^\d{1,2}:\d{2}$")
@@ -457,6 +467,25 @@ def _parse_env_value(value: str, key: str = "") -> Any:
         return yaml.safe_load(value)
     except yaml.YAMLError:
         return value
+
+
+def _parse_env_list_value(value: str) -> list[str]:
+    """把 ``WORKER__DISCOVER__PLATFORMS`` 环境变量解析成字符串列表。
+
+    兼容逗号分隔（``personal,community``）与 YAML 列表（``[personal, community]``）
+    两种写法；空字符串返回空列表。
+    """
+    if value == "":
+        return []
+    try:
+        parsed = yaml.safe_load(value)
+    except yaml.YAMLError:
+        parsed = value
+    if isinstance(parsed, list):
+        return [str(item).strip() for item in parsed if str(item).strip()]
+    if isinstance(parsed, str):
+        return [part.strip() for part in parsed.split(",") if part.strip()]
+    return [str(parsed).strip()] if str(parsed).strip() else []
 
 
 @lru_cache

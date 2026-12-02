@@ -1651,6 +1651,60 @@ repositories:
         assert hidden == 0
         repo_repository.soft_delete_skill_repositories.assert_not_called()
 
+    async def test_hide_removed_catalog_repos_scoped_to_platforms(self):
+        """platforms 过滤时删除差集只在活动渠道内计算：personal 内真正消失的
+        仓库仍被隐藏，community 仓库即便不在期望集合也不被误删。"""
+
+        session = MagicMock()
+        skill_repository = MagicMock()
+        skill_repository.session = session
+        repo_repository = MagicMock()
+        repo_repository.soft_delete_skill_repositories = AsyncMock()
+        repo_repository.reconcile_skill_nums = AsyncMock(return_value=0)
+        contributor_repository = MagicMock()
+        contributor_repository.reconcile_skill_counts = AsyncMock(return_value=0)
+        manager = SkillManager(skill_repository, repo_repository, contributor_repository)
+
+        stayed_request = SkillRepositoryRequest(
+            url="https://github.com/alice/tools",
+            platform="personal",
+        )
+        normalized = manager._normalize_repository_request(stayed_request)
+        stayed_repo_name = manager._derive_repo_name(normalized)
+        stayed_author = manager._derive_catalog_author(normalized)
+
+        repo_repository.list_skill_repositories = AsyncMock(
+            return_value=[
+                SimpleNamespace(
+                    id=1,
+                    repo_name=stayed_repo_name,
+                    platform="personal",
+                    author=stayed_author,
+                ),
+                SimpleNamespace(
+                    id=2,
+                    repo_name="bob_other",
+                    platform="personal",
+                    author="bob",
+                ),
+                SimpleNamespace(
+                    id=3,
+                    repo_name="acme_tools",
+                    platform="community",
+                    author="sig-demo",
+                ),
+            ]
+        )
+
+        hidden = await manager.hide_removed_catalog_repos(
+            [stayed_request], platforms=["personal"]
+        )
+
+        assert hidden == 1
+        repo_repository.soft_delete_skill_repositories.assert_awaited_once()
+        removed_ids = repo_repository.soft_delete_skill_repositories.await_args.args[0]
+        assert removed_ids == [2]
+
     async def test_sync_catalog_source_skips_when_platform_unchanged(self):
         """Issue #9: no migration (and no writes) when the catalog view matches."""
 
@@ -3369,6 +3423,28 @@ class TestSkillUrlContribution:
 
         with pytest.raises(ValueError, match="skill_name and skill_url"):
             build_configured_discover_requests(repository_path=tmp_path)
+
+    def test_build_requests_filters_by_platforms(self, tmp_path):
+        """platforms 过滤时只构建指定渠道的请求，config_keys 同步收窄。"""
+        personal_file = tmp_path / "personal" / "alice" / "skill.yaml"
+        personal_file.parent.mkdir(parents=True)
+        personal_file.write_text(
+            "skill_repos:\n  - url: https://github.com/alice/tools.git\n",
+            encoding="utf-8",
+        )
+        community_file = tmp_path / "community" / "sig-demo" / "skill.yaml"
+        community_file.parent.mkdir(parents=True)
+        community_file.write_text(
+            "skill_repos:\n  - url: https://github.com/acme/tools.git\n",
+            encoding="utf-8",
+        )
+
+        requests, config_keys = build_configured_discover_requests(
+            repository_path=tmp_path, platforms=["personal"]
+        )
+
+        assert config_keys == ["personal"]
+        assert [request.platform for request in requests] == ["personal"]
 
     async def test_configured_discover_skill_paths_restricts_scan_scope(self):
         """URL 方式贡献：请求 skill_paths 非空时只扫描登记的 SKILL.md。"""

@@ -91,6 +91,7 @@ class DiscoverScheduler(ChainedTaskRunner):
         requests, config_keys = await asyncio.to_thread(
             build_configured_discover_requests,
             repository_path=repository_path,
+            platforms=self._config.platforms,
         )
         run_started = time.monotonic()
         run_started_wall = datetime.now()
@@ -116,7 +117,9 @@ class DiscoverScheduler(ChainedTaskRunner):
             # 先同步隐藏 catalog 中已消失的仓库，再开始扫描新增/更新。
             # 失败仅记录日志，不阻断本轮扫描（清理属于兜底修复，非主流程）。
             try:
-                removed_repos = await manager.hide_removed_catalog_repos(requests)
+                removed_repos = await manager.hide_removed_catalog_repos(
+                    requests, platforms=self._config.platforms
+                )
                 removed_skills = await manager.hide_removed_catalog_skills(requests)
                 if removed_repos or removed_skills:
                     logger.info(
