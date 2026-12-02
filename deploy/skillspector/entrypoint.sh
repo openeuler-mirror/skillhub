@@ -36,19 +36,45 @@ security = data.get("security", {}) or {}
 model = data.get("model", {}) or {}
 
 
+def env_value(*names):
+    """返回第一个非空的同名环境变量值（用于 .env 注入的敏感配置）。"""
+    for name in names:
+        value = os.environ.get(name)
+        if value is not None and str(value).strip() != "":
+            return value
+    return None
+
+
 def sec(field, default=""):
-    value = security.get(field, default)
+    value = env_value("SECURITY__{}".format(field.upper()))
+    if value is None:
+        value = security.get(field, default)
     return default if value is None else value
 
 
 def model_field(field, default=""):
-    """当前生效 provider 的模型配置，语义与 ModelConfig.resolve() 一致。"""
-    provider = str(model.get("provider", "") or "")
+    """当前生效 provider 的模型配置，语义与 ModelConfig.resolve() 一致。
+
+    敏感值优先读环境变量（deploy/.env -> MODEL__PROVIDERS__<NAME>__<FIELD>），
+    其次读 config.yaml。
+    """
+    provider = env_value("MODEL__PROVIDER")
+    if provider is None:
+        provider = str(model.get("provider", "") or "")
+    provider = str(provider)
     if provider:
-        entry = (model.get("providers", {}) or {}).get(provider) or {}
-        value = entry.get(field, default)
+        env_prefix = "MODEL__PROVIDERS__{}__{}".format(
+            provider.upper().replace("-", "_").replace(".", "_"),
+            field.upper(),
+        )
+        value = env_value(env_prefix)
+        if value is None:
+            entry = (model.get("providers", {}) or {}).get(provider) or {}
+            value = entry.get(field, default)
     else:
-        value = model.get(field, default)
+        value = env_value("MODEL__{}".format(field.upper()))
+        if value is None:
+            value = model.get(field, default)
     return default if value is None else value
 
 

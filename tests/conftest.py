@@ -1,6 +1,14 @@
 import asyncio
+from pathlib import Path
 
 import pytest
+from dotenv import load_dotenv
+
+# 本地测试与部署保持一致：敏感配置统一放在 deploy/.env（已被 git 忽略）。
+# 显式设置的环境变量优先，CI 可自行注入。
+_env_file = Path(__file__).resolve().parent.parent / "deploy" / ".env"
+if _env_file.exists():
+    load_dotenv(_env_file, override=False)
 
 
 @pytest.fixture(scope="session")

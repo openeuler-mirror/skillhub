@@ -31,9 +31,10 @@ class TestPartialMeta:
         assert meta["updated_at"].endswith("+08:00")
 
     def test_metadata_time_uses_configured_timezone(self):
-        config = AuditLLMReviewConfig(api_key="test", timezone="UTC")
+        config = AuditLLMReviewConfig(api_key="test")
         meta = build_partial_meta(
             config,
+            timezone="UTC",
             issues_count=1,
             reviewed_count=1,
             false_positive_indices=set(),

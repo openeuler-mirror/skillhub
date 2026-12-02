@@ -1,4 +1,4 @@
-"""启动后台补分类：为 category 为空的 skills 行补跑 DeepSeek 分类。
+"""启动后台补分类：为 category 为空的 skills 行补跑 LLM 分类。
 
 补齐缺口：分类降级落空（LLM 超时/503）的行，若 skill 内容一直不变，
 reconcile 的 `_is_content_unchanged` 会跳过更新，空分类永远补不上；
@@ -27,7 +27,7 @@ from typing import Any
 
 from sqlalchemy import and_, or_, text, update
 
-from src.ai.category_classifier import DeepSeekCategoryClassifier
+from src.ai.category_classifier import LLMCategoryClassifier
 from src.ai.llm import LLM_SLOTS
 from src.core.database import AsyncSessionLocal
 from src.models.orm import Skill
@@ -78,7 +78,7 @@ class _UnclassifiedRow:
 
 def _build_classifier():
     """初始化分类器；失败（如 catalog 同步失败）返回 None 由调用方跳过。"""
-    return DeepSeekCategoryClassifier()
+    return LLMCategoryClassifier()
 
 
 async def _fetch_chunk(after_id: uuid.UUID | None, limit: int) -> list[_UnclassifiedRow]:

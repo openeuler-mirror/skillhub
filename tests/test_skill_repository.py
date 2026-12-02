@@ -39,7 +39,7 @@ from src.jobs.remediation import security as security_backfill
 from src.ai.category_classifier import (
     CATEGORY_RETRY_ATTEMPTS,
     CategoryClassificationError,
-    DeepSeekCategoryClassifier,
+    LLMCategoryClassifier,
 )
 from src.api.routes.health import router
 from src.api.routes.skills import list_skills
@@ -2259,7 +2259,7 @@ repositories:
 
 
 class TestReconcileSkillStatistics:
-    """扫描落库后的统计自愈：contributors.skill_count / skill_repos.skill_num。"""
+    """扫描落库后的统计重算：contributors.skill_count / skill_repos.skill_num。"""
 
     def _make_manager(self, repo_repository, contributor_repository):
         return SkillManager(MagicMock(), repo_repository, contributor_repository)
@@ -2289,7 +2289,7 @@ class TestReconcileSkillStatistics:
         repo_repo.reconcile_skill_nums.side_effect = RuntimeError("boom")
         manager = self._make_manager(repo_repo, None)
 
-        # 不应抛异常：扫描结果已提交，统计自愈失败只告警
+        # 不应抛异常：扫描结果已提交，统计重算失败只告警
         await manager._reconcile_skill_statistics()
 
 
@@ -2869,22 +2869,25 @@ class TestGitOperationsMaterialize:
         assert "does not exist" in caplog.text
 
 
-class TestDeepSeekCategoryClassifier:
+class TestLLMCategoryClassifier:
     @staticmethod
     def _make_classifier():
         with patch(
             "src.ai.category_classifier.load_skill_categories",
             return_value=["Development and Build", "others"],
         ):
-            return DeepSeekCategoryClassifier(repository_path=None)
+            classifier = LLMCategoryClassifier(repository_path=None)
+        # 配置中的 API Key 由 deploy/.env 注入，单测显式给值避免依赖环境
+        classifier.api_key = "test-key"
+        return classifier
 
     def test_classify_retries_transient_timeout_then_succeeds(self):
 
         classifier = self._make_classifier()
         with (
             patch.object(
-                DeepSeekCategoryClassifier,
-                "_call_deepseek",
+                LLMCategoryClassifier,
+                "_call_llm",
                 side_effect=[
                     httpx.ReadTimeout("The read operation timed out"),
                     "Development and Build",
@@ -2909,12 +2912,12 @@ class TestDeepSeekCategoryClassifier:
         classifier = self._make_classifier()
         with (
             patch.object(
-                DeepSeekCategoryClassifier,
-                "_call_deepseek",
+                LLMCategoryClassifier,
+                "_call_llm",
                 side_effect=httpx.ReadTimeout("The read operation timed out"),
             ) as call_mock,
             patch.object(
-                DeepSeekCategoryClassifier,
+                LLMCategoryClassifier,
                 "_normalize_category",
                 # 第一次调用（入口校验）判非法以进入 LLM 路径，
                 # 第二次调用（降级校验）归一为合法标准分类
@@ -2939,8 +2942,8 @@ class TestDeepSeekCategoryClassifier:
         classifier = self._make_classifier()
         with (
             patch.object(
-                DeepSeekCategoryClassifier,
-                "_call_deepseek",
+                LLMCategoryClassifier,
+                "_call_llm",
                 side_effect=httpx.ReadTimeout("The read operation timed out"),
             ) as call_mock,
             patch("src.ai.category_classifier.time.sleep"),
@@ -2961,8 +2964,8 @@ class TestDeepSeekCategoryClassifier:
         classifier = self._make_classifier()
         with (
             patch.object(
-                DeepSeekCategoryClassifier,
-                "_call_deepseek",
+                LLMCategoryClassifier,
+                "_call_llm",
                 side_effect=RuntimeError("invalid api key"),
             ) as call_mock,
             patch("src.ai.category_classifier.time.sleep") as sleep_mock,
@@ -2988,10 +2991,10 @@ class TestDeepSeekCategoryClassifier:
             "boom", request=request, response=httpx.Response(401, request=request)
         )
 
-        assert DeepSeekCategoryClassifier._is_transient_error(httpx.ReadTimeout("t")) is True
-        assert DeepSeekCategoryClassifier._is_transient_error(server_error) is True
-        assert DeepSeekCategoryClassifier._is_transient_error(auth_error) is False
-        assert DeepSeekCategoryClassifier._is_transient_error(RuntimeError("x")) is False
+        assert LLMCategoryClassifier._is_transient_error(httpx.ReadTimeout("t")) is True
+        assert LLMCategoryClassifier._is_transient_error(server_error) is True
+        assert LLMCategoryClassifier._is_transient_error(auth_error) is False
+        assert LLMCategoryClassifier._is_transient_error(RuntimeError("x")) is False
 
 
 class TestSearchService:
@@ -3127,7 +3130,7 @@ class TestAsyncNonBlocking:
 
 
 class TestDeleteCleanup:
-    """删除仓库/技能时的软关联清理与统计自愈。"""
+    """删除仓库/技能时的软关联清理与统计重算。"""
 
     async def test_delete_skill_repositories_cleans_skill_and_version_soft_links(self):
         skill_one, skill_two, version_one = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
