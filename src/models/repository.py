@@ -651,6 +651,7 @@ class SkillRepository:
         tagged_skills: list[SkillVersion],
         *,
         commit: bool = True,
+        all_tags: list[str] | None = None,
     ) -> tuple[list[Skill], list[SkillVersion]]:
         """Sync skills/versions for one repository, retrying once on a dead connection.
 
@@ -670,6 +671,7 @@ class SkillRepository:
         try:
             return await self._store_skills_and_versions_once(
                 skill_repo_id, latest_skills, tagged_skills, commit=commit,
+                all_tags=all_tags,
             )
         except InterfaceError as exc:
             logger.warning(
@@ -685,6 +687,7 @@ class SkillRepository:
                 pass
             return await self._store_skills_and_versions_once(
                 skill_repo_id, latest_skills, tagged_skills, commit=commit,
+                all_tags=all_tags,
             )
 
     async def _store_skills_and_versions_once(
@@ -694,6 +697,7 @@ class SkillRepository:
         tagged_skills: list[SkillVersion],
         *,
         commit: bool = True,
+        all_tags: list[str] | None = None,
     ) -> tuple[list[Skill], list[SkillVersion]]:
         existing_result = await self.session.execute(
             select(Skill)
@@ -772,10 +776,20 @@ class SkillRepository:
             if version.skill_id
         }
 
-        removed_version_ids = [
-            existing_versions[key].id
-            for key in set(existing_versions) - set(scanned_versions)
-        ]
+        all_tags_set = set(all_tags or [])
+        removed_version_ids: list[uuid.UUID] = []
+        for key, existing_version in existing_versions.items():
+            if key in scanned_versions:
+                continue
+            # tag 版本：仅当该 tag 已从仓库全量 tag 名单消失才删除。扫描只取
+            # top-N tag，若按「不在本次扫描结果」直接删，会把落在窗口之外但
+            # 仍然存在的 tag 版本误删（历史版本 churn）。
+            if existing_version.extra_metadata.get('version_source') == 'tag':
+                if existing_version.version not in all_tags_set:
+                    removed_version_ids.append(existing_version.id)
+            else:
+                # metadata 版本：不在本次扫描即视为已删除（HEAD 始终扫描）。
+                removed_version_ids.append(existing_version.id)
         if removed_version_ids:
             await self.session.execute(
                 delete(SkillVersion).where(SkillVersion.id.in_(removed_version_ids))
@@ -1230,11 +1244,11 @@ class SkillRepository:
     ) -> int:
         """删除仓库下 skill_id 不在期望集合内的 skill 及其版本，返回删除的 skill 行数。
 
-        与 ``store_skills_and_versions`` 的 diff 删除同口径，但额外清理
-        security_audits / download_history 软关联（store 的 diff 删除不清理，
-        会留下孤儿数据）。用于扫描前的「同步删除」：catalog 中撤销登记的
-        ``skills[].skill_url`` / ``local_skills`` 条目对应的 skill 据此删除，
-        即使远端仓库 commit 未变化（``discover`` 的 commit 短路会跳过扫描）。
+        与 ``store_skills_and_versions`` 的 diff 删除同口径，均会清理
+        security_audits / download_history 软关联。用于扫描前的「同步删除」：
+        catalog 中撤销登记的 ``skills[].skill_url`` / ``local_skills`` 条目对应
+        的 skill 据此删除，即使远端仓库 commit 未变化（``discover`` 的 commit
+        短路会跳过扫描）。
         """
         if not expected_skill_ids:
             return 0

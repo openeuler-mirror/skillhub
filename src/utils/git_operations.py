@@ -189,7 +189,7 @@ class GitOperations:
         repo_url: str | None,
     ) -> dict[str, Any]:
         commit_id = self.get_repository_head_commit_id(clone_dir)
-        latest_tags = self._get_repository_latest_tags(clone_dir, clone_url, repo_url)
+        latest_tags, all_tags = self._get_repository_latest_tags(clone_dir, clone_url, repo_url)
         latest_tag_commits = {
             tag: self._get_git_ref_commit_id(clone_dir, tag)
             for tag in latest_tags
@@ -197,6 +197,7 @@ class GitOperations:
         return {
             'commit_id': commit_id,
             'latest_tags': latest_tags,
+            'all_tags': all_tags,
             'latest_tag_commits': latest_tag_commits,
             'is_shallow_repository': self.is_shallow_repository(clone_dir),
         }
@@ -552,17 +553,24 @@ class GitOperations:
         clone_dir: Path,
         clone_url: str,
         repo_url: str | None,
-    ) -> list[str]:
+    ) -> tuple[list[str], list[str]]:
+        """Return ``(latest_tags, all_tags)``.
+
+        ``latest_tags`` is the top-N (by creator date) tags actually fetched for
+        scanning; ``all_tags`` is the full remote tag-name list (cheap
+        ``ls-remote``), used by the store layer to distinguish "tag deleted"
+        from "tag outside the scan window".
+        """
         candidate_tags = self._list_remote_tags(clone_dir, clone_url, repo_url)
         if not candidate_tags:
-            return []
+            return [], []
 
-        tags_by_date = self._sort_remote_tags_by_creator_date(
+        all_tags = self._sort_remote_tags_by_creator_date(
             clone_dir, clone_url, repo_url, candidate_tags,
         )
-        latest_tags = tags_by_date[:self.max_tags_per_repo]
+        latest_tags = all_tags[:self.max_tags_per_repo]
         if not latest_tags:
-            return []
+            return [], []
 
         # The metadata pass uses tree:0, so force a second fetch for the
         # selected tags with blob:none.  ``--refetch`` avoids negotiation
@@ -586,8 +594,8 @@ class GitOperations:
                 'Failed to fetch skill repo tags for %s: %s', clone_dir, exc,
             )
             self._cleanup_orphaned_tmp_packs(clone_dir)
-            return []
-        return latest_tags
+            return [], []
+        return latest_tags, all_tags
 
     def _sort_remote_tags_by_creator_date(
         self,

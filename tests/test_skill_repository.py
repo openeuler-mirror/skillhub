@@ -1834,7 +1834,7 @@ repositories:
             patch.object(
                 SkillManager,
                 "_discover_skills",
-                AsyncMock(return_value=([], [], "c" * 40)),
+                AsyncMock(return_value=([], [], "c" * 40, [])),
             ),
             patch.object(
                 SkillManager,
@@ -1853,6 +1853,7 @@ repositories:
             [],
             [],
             commit=False,
+            all_tags=[],
         )
         repo_repository.update_skill_repository.assert_awaited_once_with(
             repo.id,
@@ -1902,7 +1903,7 @@ repositories:
             patch.object(
                 SkillManager,
                 "_discover_skills",
-                AsyncMock(return_value=([scanned_skill], [], "c" * 40)),
+                AsyncMock(return_value=([scanned_skill], [], "c" * 40, [])),
             ),
             patch.object(
                 SkillManager,
@@ -1990,7 +1991,7 @@ repositories:
             patch.object(
                 SkillManager,
                 "_discover_skills",
-                AsyncMock(return_value=(scanned_skills, [], "c" * 40)),
+                AsyncMock(return_value=(scanned_skills, [], "c" * 40, [])),
             ),
             patch.object(SkillManager, "_store_to_security_audits", AsyncMock()),
         ):
@@ -2710,9 +2711,10 @@ class TestGitOperationsTags:
         assert _git(clone_dir, "tag").splitlines() == []
 
         git_ops = GitOperations(github_token=None, max_tags_per_repo=2)
-        tags = git_ops._get_repository_latest_tags(clone_dir, f"file://{origin}", None)
+        latest_tags, all_tags = git_ops._get_repository_latest_tags(clone_dir, f"file://{origin}", None)
 
-        assert tags == ["v2.0.0", "v1.0.1"]
+        assert latest_tags == ["v2.0.0", "v1.0.1"]
+        assert all_tags == ["v2.0.0", "v1.0.1", "v1.0.0"]
         # Only the selected tags land in the clone; v1.0.0 must stay unfetched.
         local_tags = _git(clone_dir, "tag").splitlines()
         assert local_tags == ["v1.0.1", "v2.0.0"]
@@ -2744,9 +2746,10 @@ class TestGitOperationsTags:
         )
 
         git_ops = GitOperations(github_token=None, max_tags_per_repo=2)
-        tags = git_ops._get_repository_latest_tags(clone_dir, f"file://{origin}", None)
+        latest_tags, all_tags = git_ops._get_repository_latest_tags(clone_dir, f"file://{origin}", None)
 
-        assert tags == ["stable-summer", "release-final"]
+        assert latest_tags == ["stable-summer", "release-final"]
+        assert all_tags == ["stable-summer", "release-final", "v99.0.0"]
         assert _git(clone_dir, "tag").splitlines() == ["release-final", "stable-summer"]
 
     def test_get_repository_latest_tags_cleans_orphaned_packs_on_failure(self, tmp_path):
@@ -2771,9 +2774,10 @@ class TestGitOperationsTags:
             GitOperations, "_run_git_command_with_auth_retry",
             side_effect=subprocess.TimeoutExpired(cmd="git", timeout=1),
         ):
-            tags = git_ops._get_repository_latest_tags(clone_dir, str(origin), None)
+            latest_tags, all_tags = git_ops._get_repository_latest_tags(clone_dir, str(origin), None)
 
-        assert tags == []
+        assert latest_tags == []
+        assert all_tags == []
         assert not orphaned.exists()
 
 
@@ -3241,7 +3245,10 @@ class TestDeleteCleanup:
         """扫描 diff 删除已消失的 tag 版本时，同步清理其软关联记录。"""
         version_uuid = uuid.uuid4()
         existing_version = SimpleNamespace(
-            id=version_uuid, skill_id="acme/skill", version="1.0.0",
+            id=version_uuid,
+            skill_id="acme/skill",
+            version="1.0.0",
+            extra_metadata={"version_source": "tag"},
         )
         session = AsyncMock()
         empty_skills = MagicMock()
@@ -3263,6 +3270,35 @@ class TestDeleteCleanup:
             )
 
         related_mock.assert_awaited_once_with([version_uuid])
+
+    async def test_store_skills_keeps_tag_outside_scan_window(self):
+        """tag 落在 top-N 扫描窗口之外但仍存在于全量 tag 名单 → 不删除。"""
+        version_uuid = uuid.uuid4()
+        existing_version = SimpleNamespace(
+            id=version_uuid,
+            skill_id="acme/skill",
+            version="1.0.0",
+            extra_metadata={"version_source": "tag"},
+        )
+        session = AsyncMock()
+        empty_skills = MagicMock()
+        empty_skills.scalars.return_value.all.return_value = []
+        existing_versions = MagicMock()
+        existing_versions.scalars.return_value.all.return_value = [existing_version]
+        session.execute.side_effect = [
+            empty_skills,
+            existing_versions,
+        ]
+        related_mock = AsyncMock()
+        with patch(
+            "src.models.repository.SkillRepository.delete_skill_related_records",
+            related_mock,
+        ):
+            await SkillRepository(session).store_skills_and_versions(
+                uuid.uuid4(), [], [], commit=False, all_tags=["1.0.0", "2.0.0"],
+            )
+
+        related_mock.assert_not_called()
 
     async def test_delete_dangling_audits_removes_orphaned_audits(self):
         audit_one, audit_two = uuid.uuid4(), uuid.uuid4()

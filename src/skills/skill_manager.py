@@ -355,7 +355,7 @@ class SkillManager:
         # 本轮 discover 第一次扫描仓库前构建/复用 license checker；不可用时
         # 返回 None，SkillScanner 自动跳过增量判定（字段留空，等待下一轮扫描回填）。
         self._scanner.license_checker = await self._ensure_license_checker()
-        latest_skills, tagged_skills, repository_commit_id = await self._discover_skills(
+        latest_skills, tagged_skills, repository_commit_id, all_tags = await self._discover_skills(
             repo,
             clone_dir=clone_dir,
             author=author,
@@ -385,6 +385,7 @@ class SkillManager:
             latest_skills,
             tagged_skills,
             commit=False,
+            all_tags=all_tags,
         )
         await self._store_to_security_audits(
             latest_skills,
@@ -683,6 +684,7 @@ class SkillManager:
             commit=False,
         )
         repository_commit_id = as_optional_str(repository_git_metadata.get('commit_id'))
+        all_tags = repository_git_metadata.get('all_tags') or []
         latest_skills, tagged_skills = await self._scanner.start_scan(
             repo=repo,
             repo_root=clone_dir,
@@ -693,7 +695,7 @@ class SkillManager:
             skill_authors=skill_authors,
             skill_platforms=skill_platforms,
         )
-        return latest_skills, tagged_skills, repository_commit_id
+        return latest_skills, tagged_skills, repository_commit_id, all_tags
 
     async def _store_to_security_audits(
         self,

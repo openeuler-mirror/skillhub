@@ -132,7 +132,7 @@ class ChainedTaskRunner(ABC):
         """执行一轮业务逻辑。"""
 
     def _on_started(self) -> None:
-        self._logger.info("%s scheduler started", self._log_prefix)
+        self._logger.info("%s scheduler started (background task)", self._log_prefix)
 
     def _on_stopped(self) -> None:
         self._logger.info("%s scheduler stopped", self._log_prefix)
