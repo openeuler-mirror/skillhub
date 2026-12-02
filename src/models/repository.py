@@ -780,6 +780,9 @@ class SkillRepository:
             await self.session.execute(
                 delete(SkillVersion).where(SkillVersion.id.in_(removed_version_ids))
             )
+            # 清理被删版本的软关联（security_audits / download_history 无外键，
+            # 不会级联；否则会留下孤儿数据）
+            await self.delete_skill_related_records(removed_version_ids)
 
         for version_key, version in scanned_versions.items():
             version.skill_repo_id = skill_repo_id
@@ -1107,6 +1110,39 @@ class SkillRepository:
         )
         await self.session.flush()
         return int(audit_result.rowcount or 0) + int(history_result.rowcount or 0)
+
+    async def delete_dangling_audits(self, commit: bool = True) -> int:
+        """删除 resource_id 找不到任何 skill / skill_version 的悬空 security_audits。
+
+        历史遗留：早期删 skill/version 时 delete_skill_related_records 未覆盖所有
+        路径（如 store 的 diff 删版本），留下 resource_id 悬空的审计行。这些行
+        resource_id 为已删除行的旧 UUID（uuid4 不复用），永久无归属。幂等，
+        无悬空时零改动。返回删除的 audit 行数。
+        """
+        dangling_ids_result = await self.session.execute(
+            select(SecurityAudit.id)
+            .outerjoin(Skill, Skill.id == SecurityAudit.resource_id)
+            .outerjoin(SkillVersion, SkillVersion.id == SecurityAudit.resource_id)
+            .where(
+                SecurityAudit.resource_type == "skill",
+                Skill.id.is_(None),
+                SkillVersion.id.is_(None),
+            )
+        )
+        dangling_ids = [row[0] for row in dangling_ids_result.all()]
+        if not dangling_ids:
+            return 0
+
+        audit_result = await self.session.execute(
+            delete(SecurityAudit).where(SecurityAudit.id.in_(dangling_ids))
+        )
+        if commit:
+            await self.session.commit()
+        else:
+            await self.session.flush()
+        deleted = int(audit_result.rowcount or 0)
+        logger.info("Deleted dangling security_audits: %d", deleted)
+        return deleted
 
     async def delete_orphan_skills(self, commit: bool = True) -> int:
         """删除 skill_repo_id 指向不存在仓库的孤儿 skill / skill_version 及软关联。

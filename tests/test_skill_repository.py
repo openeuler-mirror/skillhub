@@ -3183,6 +3183,57 @@ class TestDeleteCleanup:
             skill_uuid, version_one, version_two,
         }
 
+    async def test_store_skills_cleans_removed_version_soft_links(self):
+        """扫描 diff 删除已消失的 tag 版本时，同步清理其软关联记录。"""
+        version_uuid = uuid.uuid4()
+        existing_version = SimpleNamespace(
+            id=version_uuid, skill_id="acme/skill", version="1.0.0",
+        )
+        session = AsyncMock()
+        empty_skills = MagicMock()
+        empty_skills.scalars.return_value.all.return_value = []
+        existing_versions = MagicMock()
+        existing_versions.scalars.return_value.all.return_value = [existing_version]
+        session.execute.side_effect = [
+            empty_skills,
+            existing_versions,
+            SimpleNamespace(rowcount=1),
+        ]
+        related_mock = AsyncMock()
+        with patch(
+            "src.models.repository.SkillRepository.delete_skill_related_records",
+            related_mock,
+        ):
+            await SkillRepository(session).store_skills_and_versions(
+                uuid.uuid4(), [], [], commit=False,
+            )
+
+        related_mock.assert_awaited_once_with([version_uuid])
+
+    async def test_delete_dangling_audits_removes_orphaned_audits(self):
+        audit_one, audit_two = uuid.uuid4(), uuid.uuid4()
+        session = AsyncMock()
+        session.execute = AsyncMock(
+            side_effect=[
+                SimpleNamespace(all=lambda: [(audit_one,), (audit_two,)]),
+                SimpleNamespace(rowcount=2),
+            ]
+        )
+        deleted = await SkillRepository(session).delete_dangling_audits(commit=False)
+
+        assert deleted == 2
+        session.flush.assert_awaited_once()
+        session.commit.assert_not_called()
+
+    async def test_delete_dangling_audits_noop_when_none(self):
+        session = AsyncMock()
+        session.execute = AsyncMock(side_effect=[SimpleNamespace(all=lambda: [])])
+        deleted = await SkillRepository(session).delete_dangling_audits(commit=False)
+
+        assert deleted == 0
+        # 只查悬空 id 一次，未执行删除
+        assert session.execute.await_count == 1
+
     async def test_delete_skill_repository_reconciles_statistics(self):
         manager = SkillManager(MagicMock(), AsyncMock())
         stored = SimpleNamespace(id=uuid.uuid4(), local_path=None)

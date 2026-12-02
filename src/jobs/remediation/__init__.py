@@ -10,9 +10,9 @@ LLM 超时、写库中断），且内容不变时 reconcile 不重扫、缺口�
 - category：``category`` 缺口 → ``src/jobs/remediation/category.py``（分类器补跑）；
 - embedding：``embedding`` 缺口 → ``src/jobs/remediation/embedding_indexer.py`` 的
   ``embed_missing``（向量补建）；
-- orphan_cleanup：``skill_repo_id`` 悬空的孤儿 skill / skill_version 清理，
-  修复仓库删除时外键 CASCADE 未生效留下的残留（``SkillRepository
-  .delete_orphan_skills``）——在衍生字段补齐前先行执行。
+- orphan_cleanup：悬空的孤儿数据清理——``skill_repo_id`` 悬空的 skill /
+  skill_version（``delete_orphan_skills``）与 ``resource_id`` 悬空的
+  security_audits（``delete_dangling_audits``）——在衍生字段补齐前先行执行。
 
 各类缺口互不影响（embedding 只看 risk_score 已就绪的存量行）；各任务自持
 pg_advisory_lock（embedding 的锁另与全量重建脚本互斥），单任务锁被占用或
@@ -42,17 +42,28 @@ LOG_PREFIX = "[Remediation]"
 
 
 async def _run_orphan_cleanup() -> dict[str, Any]:
-    """清理孤儿数据：skill_repo_id 指向不存在仓库的 skill / skill_version。
+    """清理孤儿数据：悬空的 skill / skill_version 与 security_audits。
 
-    修复历史遗留——仓库删除时若外键 CASCADE 未生效会留下悬空行，导致后续
-    重建同 skill_id 时触发唯一键冲突。幂等，无孤儿时零改动。
+    - ``skill_repo_id`` 指向不存在仓库的 skill / skill_version——仓库删除时若
+      外键 CASCADE 未生效会留下悬空行，导致后续重建同 skill_id 时触发唯一键
+      冲突（``delete_orphan_skills``）；
+    - ``resource_id`` 找不到任何 skill / skill_version 的 security_audits——删
+      skill/version 时 delete_skill_related_records 未覆盖所有路径留下的残行
+      （``delete_dangling_audits``）。
+
+    两者幂等，无孤儿时零改动。
     """
     from src.core.database import AsyncSessionLocal
     from src.models.repository import SkillRepository
 
     async with AsyncSessionLocal() as session:
-        orphan_skills = await SkillRepository(session).delete_orphan_skills()
-    return {"orphan_skills_deleted": orphan_skills}
+        repo = SkillRepository(session)
+        orphan_skills = await repo.delete_orphan_skills()
+        dangling_audits = await repo.delete_dangling_audits()
+    return {
+        "orphan_skills_deleted": orphan_skills,
+        "dangling_audits_deleted": dangling_audits,
+    }
 
 
 async def _run_security() -> dict[str, Any]:
@@ -102,8 +113,9 @@ async def _run_embedding() -> dict[str, Any]:
 
 
 # 补齐任务执行顺序：orphan_cleanup → security → category → embedding。
-# orphan_cleanup 先清孤儿行，避免后续扫描重建时触发 skill_id 唯一键冲突；
-# 其余字段缺口互不影响。按函数名解析而非直接引用，便于测试替换单个任务实现。
+# orphan_cleanup 先清孤儿行（悬空的 skill/version 及悬空的 security_audits），
+# 避免后续扫描重建时触发 skill_id 唯一键冲突；其余字段缺口互不影响。
+# 按函数名解析而非直接引用，便于测试替换单个任务实现。
 _REMEDIATION_TASKS = (
     ("orphan_cleanup", "_run_orphan_cleanup"),
     ("security", "_run_security"),
