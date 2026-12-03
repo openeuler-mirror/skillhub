@@ -91,7 +91,7 @@ class _ScheduledTaskChainTrigger:
         self.tick.set()
         self._task = asyncio.create_task(self._loop())
         logger.info(
-            "[Worker]scheduled task chain trigger started (start_time=%s, timezone=%s)",
+            "[Worker] scheduled task chain trigger started (start_time=%s, timezone=%s)",
             self._start_time,
             self._timezone,
         )
@@ -312,7 +312,7 @@ async def _worker_main() -> None:
         license_scheduler,
         audit_scheduler,
     ) = await _run_background_tasks()
-    logger.info("[Worker] skillhub worker background tasks started")
+    logger.info("[Worker] skillhub worker startup complete; background schedulers running")
 
     try:
         await stop_event.wait()

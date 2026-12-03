@@ -151,6 +151,8 @@ services:
       WORKER__START_TIME: ${WORKER__START_TIME:-00:00}
       WORKER__END_TIME: ${WORKER__END_TIME:-08:00}
       WORKER__TIMEZONE: ${WORKER__TIMEZONE:-Asia/Shanghai}
+      # discover 扫描渠道过滤：只扫指定平台（逗号分隔，如 personal）；空 = 全部
+      WORKER__DISCOVER__PLATFORMS: ${WORKER__DISCOVER__PLATFORMS:-}
       # 结果文件（所有任务共用）与慢调用/限流可观测性
       # （RESULT_DIR 留空 = storage.local_path/logs）
       WORKER__RESULT_DIR: ${WORKER__RESULT_DIR:-}

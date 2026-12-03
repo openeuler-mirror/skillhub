@@ -32,7 +32,7 @@ flowchart LR
     end
 
     subgraph worker["worker 全量重判"]
-        W1["remediation 每轮结束<br/>round_done"] --> W2["LicenseRelicensingScheduler<br/>relicense_all 全量遍历"]
+        W1["上游每轮结束<br/>round_done（remediation 优先，<br/>关闭时 discover / 定时任务链）"] --> W2["LicenseRelicensingScheduler<br/>relicense_all 全量遍历"]
         W2 --> W3["按 id 覆盖写回<br/>license + license_compliant"]
     end
 
@@ -51,11 +51,12 @@ flowchart LR
 - **增量判定（discover 扫描时）**：discover **会 import** license 判定模块，每轮
   惰性构建一个 `LicenseChecker`，对本次新增/内容变化的 record 做判定，只写
   `license` / `license_compliant`；不跳过、不删除任何 skill。
-- **全量（worker 重判）**：remediation 每轮结束后由 `LicenseRelicensingScheduler`
+- **全量（worker 重判）**：上一任务每轮结束后（remediation 关闭时为 discover
+  每轮结束，discover 也关闭时为定时任务链触发信号）由 `LicenseRelicensingScheduler`
   触发 `relicense_all`，keyset 分页遍历两张表全部行重新判定并覆盖写回，使历史
-  结论随最新准入清单刷新；`error` 本轮不写、保留原值等下轮自愈；判定期间不占
+  结论随最新准入清单刷新；`error` 本轮不写、保留原值等下轮补齐；判定期间不占
   DB 连接，`pg_advisory_lock` 与其它补齐任务互斥（锁占用则跳过本轮）；开关
-  `license_relicensing.enabled` 默认开启。
+  `worker.license_relicensing.enabled` 默认开启。
 - **可见性**：API 列表/搜索/统计按 `is_complete` 过滤，`license_compliant=0`
   判为不完备，与必填字段缺失同等排除；详情、版本列表、下载不因 license 结论
   拦截，响应中照常透出 `license` / `license_compliant`（见 §6.2）。
@@ -343,7 +344,8 @@ flowchart TD
 - **内容未变的存量行**：整行字段不更新，`license` / `license_compliant`
   也保持不变；
 - **范围边界**：本方案只覆盖 discover 增量（新入库、内容变化）；存量记录的
-  全量重判由 remediation 每轮结束后的 `LicenseRelicensingScheduler` 负责；
+  全量重判由上一任务每轮结束后的 `LicenseRelicensingScheduler` 负责
+  （remediation 关闭时为 discover 每轮结束，discover 也关闭时为定时任务链触发信号）；
 - **仓库级前置判断**：仓库 HEAD 与 `skill_repos.repository_commit_id` 相同
   时整仓跳过，不会触发增量判定（既有扫描行为）；
 - 两个字段必须成对写入，避免出现“新类型 + 旧结论”的错配；
@@ -407,15 +409,14 @@ license_check:
 对应配置模型：`src/core/config.py` 的 `LicenseCheckConfig` /
 `LicenseGateConfig` / `LicenseRepoConfig`。
 
-原定时任务专用配置（`start_time`、`timezone`、`batch_size`、
-`remote_cache_keep_days`、`remote_concurrency`）已随任务移除。
-
-全量重判由独立开关控制（默认开启，成本较高）：
+license全量重判由独立开关控制（默认开启，成本较高），配置位于 `config.yaml` 的
+`worker` 段；环境变量用 `WORKER__LICENSE_RELICENSING__*` 覆盖：
 
 ```yaml
-license_relicensing:
-  enabled: true                # remediation 每轮结束触发一次全量重判
-  result_dir: ""               # 空则 <storage.local_path>/logs
+worker:
+  result_dir: ""               # 所有任务共用；空则 <storage.local_path>/logs
+  license_relicensing:
+    enabled: true              # 上一任务每轮结束触发一次（remediation 关闭时跟随 discover，discover 也关闭时跟随定时任务链触发信号）
 ```
 
 `remote_cache_root` 同时用于远程仓库缓存与 `_local` 物化缓存；缓存目录无自动
@@ -463,7 +464,8 @@ license_relicensing:
 2. 确认 `license_check.enabled=true` 且准入清单地址可访问；
 3. 启动 worker / 触发一轮 discover：新入库与内容变化的 skill 会带上增量判定结果；
 4. 抽查 `license` / `license_compliant` 两列；
-5. 存量未变动的 skill 会在 remediation 每轮结束后的 license 全量重判中补齐。
+5. 存量未变动的 skill 会在上一任务每轮结束后的 license 全量重判中补齐
+   （remediation 关闭时为 discover 每轮结束，discover 也关闭时为定时任务链触发信号）。
 
 ### 9.2 常用核查 SQL
 
@@ -495,7 +497,7 @@ LIMIT 50;
 |------|----------|------|
 | 大量 `license_compliant IS NULL` | 存量记录未参与扫描，或增量判定持续失败 | 先检查准入清单与仓库可访问性；下一轮 license 全量重判会覆盖 |
 | discover 日志出现「仓库文件树不可用」 | 本地 clone 缺失、远端拉取失败，或 `_local` 物化缓存目录已被删除 | 检查仓库可访问性、token、`git_timeout`；清理该仓库 `_local` 缓存后重扫。该分支不会写 0 |
-| 存量 `0` 一直不被修正 | 仓库 HEAD 未变时整仓跳过 discover 增量判定 | 由 remediation 之后的 license 全量重判覆盖 |
+| 存量 `0` 一直不被修正 | 仓库 HEAD 未变时整仓跳过 discover 增量判定 | 由 worker 任务链的 license 全量重判覆盖 |
 | 全部新记录为 0 | 声明表达式非法 / 清单格式变化 | 查看 `reasons`，确认清单版本 |
 | 新入库 skill 的 `license` 为空 | 增量判定时准入清单不可用 / checker 初始化失败 | 查 discover 日志 `license pre-check`；下一轮扫描会重试 |
 | `license` 与 `license_compliant` 不一致 | 两列必须成对写入；出现不一致通常是手工改库或旧数据 | 用 9.2 的异常 SQL 排查 |
@@ -527,9 +529,10 @@ LIMIT 50;
 
 - `tests/test_skill_repository.py`：discover 增量判定成功时 UPDATE 成对写入
   `license` / `license_compliant`；未完成增量判定时不触碰两列；
-- `tests/test_worker.py`：LLM 审核在 discover 首轮完成后启动；启动失败被隔离；
-  审核关闭时不等待首轮；
-- `tests/test_discover_scheduler.py`：单轮扫描异常仍置位 `first_round_done`；
+- `tests/test_worker.py`：LLM 复核等待链尾任务的每轮完成信号（license →
+  remediation → discover 回退，首次置位即首轮完成）；启动失败被隔离；复核
+  关闭时不等待首轮；
+- `tests/test_discover_scheduler.py`：单轮扫描异常仍置位 `round_done`；
   启动/停止生命周期与调度时刻计算。
 
 运行：

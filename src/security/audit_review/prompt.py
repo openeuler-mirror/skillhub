@@ -77,6 +77,12 @@ object per finding listed above, each with its `index`, a `confidence` between 0
 and an explicit `is_vulnerability` boolean (false only for a true false positive). \
 Returning an empty array is not acceptable."""
 
+_INVALID_JSON_REMINDER = """
+
+REMINDER: your previous answer was not valid JSON. You MUST return ONLY a single JSON \
+object — no markdown fences, no surrounding text, no trailing commas, and no unescaped \
+double quotes or newlines inside string values. Use the exact schema given above."""
+
 
 def _snippet_text(issue: Any) -> str:
     """命中代码片段；二进制内容不送模型，避免占满上下文且无判定价值。"""

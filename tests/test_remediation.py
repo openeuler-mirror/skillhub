@@ -65,7 +65,7 @@ class TestRunRemediations:
             return runner
 
         with (
-            patch.object(remediation, "_run_orphan_cleanup", make_runner("orphan_cleanup", {"orphan_skills_deleted": 0})),
+            patch.object(remediation, "_run_orphan_cleanup", make_runner("orphan_cleanup", {"orphan_skills_deleted": 0, "dangling_audits_deleted": 0})),
             patch.object(remediation, "_run_security", make_runner("security", {"a": 1})),
             patch.object(remediation, "_run_category", make_runner("category", {"b": 2})),
             patch.object(remediation, "_run_embedding", make_runner("embedding", {"c": 3})),
@@ -74,6 +74,7 @@ class TestRunRemediations:
 
         assert order == ["orphan_cleanup", "security", "category", "embedding"]
         assert results["orphan_cleanup"]["orphan_skills_deleted"] == 0
+        assert results["orphan_cleanup"]["dangling_audits_deleted"] == 0
         assert results["security"]["a"] == 1
         assert results["category"]["b"] == 2
         assert results["embedding"]["c"] == 3

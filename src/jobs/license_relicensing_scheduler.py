@@ -347,12 +347,15 @@ class LicenseRelicensingScheduler(ChainedTaskRunner):
         self._save_result(started_at, stats.as_dict())
 
     def _save_result(self, started_at: datetime, stats: dict[str, Any]) -> None:
-        from src.skills.discover_result import save_discover_result_file
+        from src.skills.discover_result import (
+            license_relicensing_with_notes,
+            save_discover_result_file,
+        )
 
         document = {
             "started_at": started_at.isoformat(timespec="seconds"),
             "finished_at": datetime.now().isoformat(timespec="seconds"),
-            "license_relicensing": stats,
+            "license_relicensing": license_relicensing_with_notes(stats),
         }
         saved = save_discover_result_file(
             document,

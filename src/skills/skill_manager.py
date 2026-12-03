@@ -355,7 +355,7 @@ class SkillManager:
         # 本轮 discover 第一次扫描仓库前构建/复用 license checker；不可用时
         # 返回 None，SkillScanner 自动跳过增量判定（字段留空，等待下一轮扫描回填）。
         self._scanner.license_checker = await self._ensure_license_checker()
-        latest_skills, tagged_skills, repository_commit_id = await self._discover_skills(
+        latest_skills, tagged_skills, repository_commit_id, all_tags = await self._discover_skills(
             repo,
             clone_dir=clone_dir,
             author=author,
@@ -385,6 +385,7 @@ class SkillManager:
             latest_skills,
             tagged_skills,
             commit=False,
+            all_tags=all_tags,
         )
         await self._store_to_security_audits(
             latest_skills,
@@ -464,12 +465,18 @@ class SkillManager:
             _logger.warning('[Discover] Failed to reconcile skill statistics after scan: %s', exc)
 
     async def hide_removed_catalog_repos(
-        self, requests: list[SkillRepositoryRequest]
+        self,
+        requests: list[SkillRepositoryRequest],
+        platforms: list[str] | None = None,
     ) -> int:
         """同步隐藏 catalog 中已消失的仓库及其技能（软删除），返回隐藏的仓库数。
 
         按 (platform, author, repo_name) 求交集：数据库中在 catalog 期望集合
         外的组合即已下架。author 口径与扫描写入 skill_repos.author 一致。
+
+        ``platforms``（worker 的 ``worker.discover.platforms``）把删除差集限定
+        在本次实际扫描的渠道内；``None`` / 空列表表示不限制（覆盖全部渠道），
+        避免「只扫 personal 测试时把 community/enterprise 仓库误判为已下架」。
 
         软隐藏下 skill / skill_versions 行全部保留，仅把名下 skills 与
         skill_repos 的 ``is_soft_deleted`` 置 true（由 ``soft_delete_skill_repositories``
@@ -489,9 +496,10 @@ class SkillManager:
                 )
                 return 0
 
+        active_platforms = set(platforms) if platforms else set(CATALOG_PLATFORMS)
         expected_keys: set[tuple[str, str | None, str]] = set()
         for request in requests:
-            if request.platform not in CATALOG_PLATFORMS:
+            if request.platform not in active_platforms:
                 continue
             normalized = self._normalize_repository_request(request)
             expected_keys.add(
@@ -516,7 +524,7 @@ class SkillManager:
         repos = await self.skill_repo_repository.list_skill_repositories()
         removed = [
             repo for repo in repos
-            if repo.platform in CATALOG_PLATFORMS
+            if repo.platform in active_platforms
             and (repo.platform, repo.author, repo.repo_name) not in expected_keys
         ]
         if not removed:
@@ -524,7 +532,7 @@ class SkillManager:
 
         # 守卫 2：拟删除数量超过绝对阈值或占比阈值时拒绝删除并要求人工确认，
         # 防止 catalog 大面积骤降（解析异常）导致一次性误删大量仓库。
-        catalog_total = sum(1 for r in repos if r.platform in CATALOG_PLATFORMS)
+        catalog_total = sum(1 for r in repos if r.platform in active_platforms)
         removal_count = len(removed)
         if removal_count > MAX_CATALOG_REMOVAL_COUNT or (
             catalog_total > 0 and removal_count / catalog_total > MAX_CATALOG_REMOVAL_RATIO
@@ -676,6 +684,7 @@ class SkillManager:
             commit=False,
         )
         repository_commit_id = as_optional_str(repository_git_metadata.get('commit_id'))
+        all_tags = repository_git_metadata.get('all_tags') or []
         latest_skills, tagged_skills = await self._scanner.start_scan(
             repo=repo,
             repo_root=clone_dir,
@@ -686,7 +695,7 @@ class SkillManager:
             skill_authors=skill_authors,
             skill_platforms=skill_platforms,
         )
-        return latest_skills, tagged_skills, repository_commit_id
+        return latest_skills, tagged_skills, repository_commit_id, all_tags
 
     async def _store_to_security_audits(
         self,

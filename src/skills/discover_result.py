@@ -86,6 +86,24 @@ LICENSE_BACKFILL_NOTES: dict[str, str] = {
     "failed": "判定异常或 error（本轮未写库）的行数",
     "skipped": "本轮跳过补 license 的原因",
 }
+# license 全量重判（license_relicensing_scheduler）结果字段口径，随结果文件内嵌为
+# <key>_note，便于离线解读（与 discover / remediation 结果同风格）
+LICENSE_RELICENSING_NOTES: dict[str, str] = {
+    "total": "全量重判扫描到的行数（skills 与 skill_versions 合计）",
+    "checked": "成功写入三态的行数",
+    "compliant": "判定为合规（license_compliant=1）的行数",
+    "non_compliant": "判定为不合规（license_compliant=0）的行数",
+    "failed": "判定异常或 error（本轮未写库，保留原值等下轮）的行数",
+    "skipped": "本轮跳过重判的原因（license checker 不可用）",
+    "by_table": "按表拆分：skills=latest 行，skill_versions=Tag 版本行",
+}
+LICENSE_RELICENSING_TABLE_NOTES: dict[str, str] = {
+    "total": "该表扫描到的行数",
+    "checked": "该表成功写入三态的行数",
+    "compliant": "该表判定为合规（license_compliant=1）的行数",
+    "non_compliant": "该表判定为不合规（license_compliant=0）的行数",
+    "failed": "该表判定异常或 error（本轮未写库）的行数",
+}
 # remediation_run 各补齐任务各自的 <key>_note 口径
 REMEDIATION_TASK_NOTES: dict[str, dict[str, str]] = {
     "security": SECURITY_BACKFILL_NOTES,
@@ -133,6 +151,18 @@ def skill_stats_with_notes(skill_stats: dict[str, Any]) -> dict[str, Any]:
     index = skill_stats.get("index_creation")
     if isinstance(index, dict):
         merged["index_creation"] = _with_notes(index, INDEX_CREATION_NOTES)
+    return merged
+
+
+def license_relicensing_with_notes(stats: dict[str, Any]) -> dict[str, Any]:
+    """license 全量重判结果输出前补 <key>_note，by_table 子对象同样补。"""
+    merged = _with_notes(stats, LICENSE_RELICENSING_NOTES)
+    by_table = stats.get("by_table")
+    if isinstance(by_table, dict):
+        merged["by_table"] = {
+            name: _with_notes(table_stats, LICENSE_RELICENSING_TABLE_NOTES)
+            for name, table_stats in by_table.items()
+        }
     return merged
 
 

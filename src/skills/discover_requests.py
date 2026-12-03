@@ -221,14 +221,16 @@ def _build_local_skills_request(
 
 
 def build_configured_discover_requests(
-    platform: str | None = None,
     repository_path: Path | None = None,
+    platforms: list[str] | None = None,
 ) -> tuple[list[SkillRepositoryRequest], list[str]]:
     """从 openEuler-skills catalog（或显式覆盖配置）构建 discover 请求列表。
 
     供 CLI discover 与后台定时调度共用：读取全部三个 key
     （community / personal / enterprise）并按 URL 去重。
-    指定 platform 时仅读取对应 key 且要求非空；否则每个 key 都允许为空。
+    ``platforms``（后台 worker 的 ``worker.discover.platforms``，CLI 单值
+    ``--platform`` 也包成列表传入）限制扫描的渠道子集，空/``None`` 表示
+    不限制、每个 key 都允许为空。
     """
     # The default source is the openEuler-skills catalog repository.
     if repository_path is not None:
@@ -239,10 +241,10 @@ def build_configured_discover_requests(
         repository_path = sync_openEuler_skills_repo()
     repos_dict = load_crawler_config(repository_path)
 
-    if platform is None:
-        platform_keys = list(PLATFORM_CHOICES)
+    if platforms:
+        platform_keys = [_normalize_platform(p) for p in platforms]
     else:
-        platform_keys = [_normalize_platform(platform)]
+        platform_keys = list(PLATFORM_CHOICES)
 
     requests: list[SkillRepositoryRequest] = []
     seen_urls: set[str] = set()

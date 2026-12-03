@@ -521,8 +521,8 @@ async def _run_discover_from_config(
         else sync_openEuler_skills_repo()
     )
     requests, config_keys = build_configured_discover_requests(
-        platform=args.platform,
         repository_path=repository_path,
+        platforms=[args.platform] if args.platform else None,
     )
     return await _discover_repositories_from_requests(
         manager,
