@@ -409,10 +409,7 @@ license_check:
 对应配置模型：`src/core/config.py` 的 `LicenseCheckConfig` /
 `LicenseGateConfig` / `LicenseRepoConfig`。
 
-原定时任务专用配置（`start_time`、`timezone`、`batch_size`、
-`remote_cache_keep_days`、`remote_concurrency`）已随任务移除。
-
-全量重判由独立开关控制（默认开启，成本较高），配置位于 `config.yaml` 的
+license全量重判由独立开关控制（默认开启，成本较高），配置位于 `config.yaml` 的
 `worker` 段；环境变量用 `WORKER__LICENSE_RELICENSING__*` 覆盖：
 
 ```yaml
