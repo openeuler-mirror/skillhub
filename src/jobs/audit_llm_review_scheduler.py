@@ -35,6 +35,7 @@ from typing import Any
 import httpx
 from sqlalchemy import Integer, and_, case, cast, func, literal, or_, select
 from sqlalchemy.dialects.postgresql import JSONPATH
+from sqlalchemy.orm import aliased
 
 from src.core.config import AuditLLMReviewConfig, WorkerConfig, get_settings
 from src.core.database import AsyncSessionLocal
@@ -454,6 +455,9 @@ class AuditLLMReviewScheduler(ChainedTaskRunner):
         after: tuple[int, int, int, datetime, Any] | None = None,
     ) -> list[dict[str, Any]]:
         review = SecurityAudit.details["llm_review"]
+        # skill_versions 无 is_soft_deleted / is_complete 字段，其可见性继承自所属
+        # skills；用父 skill 别名按可见口径过滤版本审计。
+        ParentSkill = aliased(Skill)
         # 排序优先级：社区 SIG 绝对优先 -> 风险等级高的优先 -> 命中数少的优先
         # -> 入库时间早的优先。keyset 游标必须是五元组，否则翻页会重复或漏记录。
         issue_count = func.jsonb_array_length(
@@ -490,7 +494,13 @@ class AuditLLMReviewScheduler(ChainedTaskRunner):
                     cast(review["attempts"].as_string(), Integer) < self._config.max_attempts,
                 ),
             ),
-            or_(Skill.id.is_not(None), SkillVersion.id.is_not(None)),
+            or_(
+                Skill.id.is_not(None),
+                and_(
+                    SkillVersion.id.is_not(None),
+                    ParentSkill.id.is_not(None),
+                ),
+            ),
         ]
         if after is not None:
             after_priority, after_risk, after_count, after_at, after_id = after
@@ -550,8 +560,23 @@ class AuditLLMReviewScheduler(ChainedTaskRunner):
                 SkillVersion.repo_url.label("version_repo_url"),
                 SkillVersion.commit_id.label("version_commit_id"),
             )
-            .outerjoin(Skill, Skill.id == SecurityAudit.resource_id)
+            .outerjoin(
+                Skill,
+                and_(
+                    Skill.id == SecurityAudit.resource_id,
+                    Skill.is_soft_deleted.is_(False),
+                    Skill.is_complete.is_(True),
+                ),
+            )
             .outerjoin(SkillVersion, SkillVersion.id == SecurityAudit.resource_id)
+            .outerjoin(
+                ParentSkill,
+                and_(
+                    ParentSkill.skill_id == SkillVersion.skill_id,
+                    ParentSkill.is_soft_deleted.is_(False),
+                    ParentSkill.is_complete.is_(True),
+                ),
+            )
             .where(*conditions)
             .order_by(
                 community_priority.desc(),
