@@ -762,6 +762,9 @@ class SkillspectorCollector:
             select(SecurityAudit)
             .where(
                 SecurityAudit.details["skillspector_async"].as_boolean() == True,  # noqa: E712
+                # 触发失败（build_number 为 None）的记录是「可观测」审计行，
+                # 无 Jenkins 构建可收集，排除以免被反复捞取后永久 skip。
+                SecurityAudit.details["skillspector_build_number"].astext.is_not(None),
                 SecurityAudit.details["skillspector_collected"].is_(None),
             )
             .limit(100)
