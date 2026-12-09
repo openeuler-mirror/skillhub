@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any
 
 from sqlalchemy import and_, or_, text, update
+from sqlalchemy.exc import SQLAlchemyError
 
 from src.ai.category_classifier import LLMCategoryClassifier
 from src.ai.llm import LLM_SLOTS
@@ -179,6 +180,9 @@ async def backfill_missing_categories(chunk_size: int = CHUNK_SIZE) -> BackfillS
         )
         if not locked.scalar():
             raise LockBusyError("category backfill lock is held by another task")
+        # 会话级 advisory lock 非事务性，提交即结束事务；否则该连接会在整个
+        # 长耗时 backfill 期间保持 idle-in-transaction，被服务端超时杀死。
+        await lock_session.commit()
         try:
             classifier = await asyncio.to_thread(_build_classifier)
             if classifier is None:
@@ -210,6 +214,15 @@ async def backfill_missing_categories(chunk_size: int = CHUNK_SIZE) -> BackfillS
             )
             return stats
         finally:
-            await lock_session.execute(
-                text("SELECT pg_advisory_unlock(:key)"), {"key": _CATEGORY_LOCK_KEY}
-            )
+            # 断开会话会自动释放 advisory lock；若连接在长任务期间已被服务端
+            # 关闭，主动解锁会抛 InterfaceError，吞掉以免掩盖真实统计结果。
+            try:
+                await lock_session.execute(
+                    text("SELECT pg_advisory_unlock(:key)"), {"key": _CATEGORY_LOCK_KEY}
+                )
+                await lock_session.commit()
+            except SQLAlchemyError:
+                logger.warning(
+                    "%s advisory unlock skipped (connection already closed)",
+                    LOG_PREFIX,
+                )

@@ -479,3 +479,39 @@ def test_collector_reconciles_skill_count_after_collection():
         collector._fetch_pending = AsyncMock(return_value=[])
         asyncio.run(collector.collect_once())
         assert repo_cls.return_value.reconcile_skill_counts.await_count == 1
+
+
+def test_fetch_pending_excludes_missing_build_number():
+    """触发失败（build_number 为 NULL）的审计行无 Jenkins 构建可收集，
+    必须被 _fetch_pending 排除，否则 collector 每轮反复 skip 造成永久 pending。"""
+    import asyncio
+
+    from sqlalchemy.dialects import postgresql
+
+    from src.security.detector import SkillspectorClient, SkillspectorCollector
+
+    client = SkillspectorClient("http://jenkins", "admin", "token")
+    session = MagicMock()
+    session.execute = AsyncMock()
+    session.commit = AsyncMock()
+    session.rollback = AsyncMock()
+    session.get = AsyncMock(return_value=MagicMock())
+
+    # 让 scalars().all() 返回空列表，避免后续收集逻辑介入
+    result = MagicMock()
+    result.scalars.return_value.all.return_value = []
+    session.execute.return_value = result
+
+    collector = SkillspectorCollector(
+        client=client,
+        session_factory=lambda: _AsyncSessionCtx(session),
+        poll_interval=0,
+    )
+
+    asyncio.run(collector._fetch_pending(session))
+
+    select_stmt = session.execute.await_args_list[0].args[0]
+    compiled = select_stmt.compile(dialect=postgresql.dialect())
+    # build_number 走 `->>`（astest）且必须带 IS NOT NULL，才能排除 JSON null
+    assert "IS NOT NULL" in str(compiled)
+    assert "skillspector_build_number" in compiled.params.values()

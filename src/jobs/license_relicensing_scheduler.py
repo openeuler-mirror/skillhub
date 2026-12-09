@@ -338,7 +338,7 @@ class LicenseRelicensingScheduler(ChainedTaskRunner):
             logger.info("%s skipped: license check disabled", LOG_PREFIX)
             return
 
-        started_at = datetime.now()
+        started_at = self._now()
         try:
             stats = await relicense_all()
         except LockBusyError:
@@ -354,7 +354,7 @@ class LicenseRelicensingScheduler(ChainedTaskRunner):
 
         document = {
             "started_at": started_at.isoformat(timespec="seconds"),
-            "finished_at": datetime.now().isoformat(timespec="seconds"),
+            "finished_at": self._now().isoformat(timespec="seconds"),
             "license_relicensing": license_relicensing_with_notes(stats),
         }
         saved = save_discover_result_file(

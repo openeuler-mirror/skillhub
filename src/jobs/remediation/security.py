@@ -30,6 +30,7 @@ from types import SimpleNamespace
 from typing import Any
 
 from sqlalchemy import text
+from sqlalchemy.exc import SQLAlchemyError
 
 from src.core.config import get_settings
 from src.core.database import AsyncSessionLocal
@@ -271,6 +272,9 @@ async def backfill_missing_security_audits(
         )
         if not locked.scalar():
             raise LockBusyError("security backfill lock is held by another task")
+        # 会话级 advisory lock 非事务性，提交即结束事务；否则该连接会在整个
+        # 长耗时 backfill 期间保持 idle-in-transaction，被服务端超时杀死。
+        await lock_session.commit()
         try:
             git_ops, detector = await asyncio.to_thread(_build_security_tools)
             if detector is None:
@@ -305,6 +309,15 @@ async def backfill_missing_security_audits(
             )
             return stats
         finally:
-            await lock_session.execute(
-                text("SELECT pg_advisory_unlock(:key)"), {"key": _SECURITY_LOCK_KEY}
-            )
+            # 断开会话会自动释放 advisory lock；若连接在长任务期间已被服务端
+            # 关闭，主动解锁会抛 InterfaceError，吞掉以免掩盖真实统计结果。
+            try:
+                await lock_session.execute(
+                    text("SELECT pg_advisory_unlock(:key)"), {"key": _SECURITY_LOCK_KEY}
+                )
+                await lock_session.commit()
+            except SQLAlchemyError:
+                logger.warning(
+                    "%s advisory unlock skipped (connection already closed)",
+                    LOG_PREFIX,
+                )
