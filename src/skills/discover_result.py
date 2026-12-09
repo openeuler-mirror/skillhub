@@ -22,7 +22,21 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from src.core.scheduling import now_in, resolve_timezone
+
 logger = logging.getLogger(__name__)
+
+
+def _now() -> datetime:
+    """结果文件时间统一按 worker.timezone 解释（与容器 TZ 无关）。
+
+    返回带时区的时间，isoformat 输出带偏移（如 +08:00），与 audit-review
+    结果文件口径一致；strptime 归档目录比较等需要裸时间的地方用
+    ``_now().replace(tzinfo=None)``。
+    """
+    from src.core.config import get_settings
+
+    return now_in(resolve_timezone(get_settings().worker.timezone))
 
 # ============ discover 结果 JSON（CLI 与自动调度共用，口径完全一致） ============
 
@@ -355,7 +369,7 @@ def _cleanup_old_result_dirs(target_root: Path, retain_days: int = 30) -> None:
     结果文件按日期归档到 YYYYMMDD 子目录，长期运行会持续累积；这里按目录名
     解析日期，删除早于保留期的目录。整体失败仅记录 warning，不影响主流程。
     """
-    cutoff = datetime.now() - timedelta(days=retain_days)
+    cutoff = _now().replace(tzinfo=None) - timedelta(days=retain_days)
     try:
         entries = list(target_root.iterdir())
     except Exception:
@@ -392,7 +406,7 @@ def save_discover_result_file(
     避免同一结果文件重复打印成功日志。
     """
     try:
-        now = datetime.now()
+        now = _now()
         # 结果文件按日期归档到子目录（如 logs/20261111/），便于按天检索与清理
         target_root = resolve_discover_result_dir(result_dir)
         date_dir = now.strftime("%Y%m%d")
@@ -449,7 +463,7 @@ def build_discover_result_document(
 
     return {
         "started_at": started_at.isoformat(timespec="seconds"),
-        "finished_at": datetime.now().isoformat(timespec="seconds"),
+        "finished_at": _now().isoformat(timespec="seconds"),
         "total_repos": total_repos,
         "config_keys": config_keys,
         "counters": _with_notes(counters, COUNTER_NOTES),

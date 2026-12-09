@@ -94,7 +94,7 @@ class DiscoverScheduler(ChainedTaskRunner):
             platforms=self._config.platforms,
         )
         run_started = time.monotonic()
-        run_started_wall = datetime.now()
+        run_started_wall = self._now()
 
         counters = {
             "created": 0,

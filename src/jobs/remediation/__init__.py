@@ -31,9 +31,15 @@ from datetime import datetime
 from typing import Any
 
 from src.core.config import get_settings
+from src.core.scheduling import now_in, resolve_timezone
 
 logger = logging.getLogger(__name__)
 LOG_PREFIX = "[Remediation]"
+
+
+def _now() -> datetime:
+    """结果文件时间统一按 worker.timezone 解释（与容器 TZ 无关）。"""
+    return now_in(resolve_timezone(get_settings().worker.timezone))
 
 
 # ── 补齐任务：run_remediations 依次执行 orphan_cleanup / security / category /
@@ -166,11 +172,11 @@ async def run_remediation_and_save(result_dir: str = "") -> dict[str, Any] | Non
         save_discover_result_file,
     )
 
-    started_at = datetime.now()
+    started_at = _now()
     results = await run_remediations()
     document = {
         "started_at": started_at.isoformat(timespec="seconds"),
-        "finished_at": datetime.now().isoformat(timespec="seconds"),
+        "finished_at": _now().isoformat(timespec="seconds"),
         "remediation_run": remediation_run_with_notes(results),
     }
     saved = save_discover_result_file(
