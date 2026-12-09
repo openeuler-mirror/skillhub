@@ -144,7 +144,7 @@ class TestRunRemediationAndSave:
 
 class TestRemediationScheduler:
     async def test_skips_round_when_past_worker_end_time(self, monkeypatch):
-        """worker.end_time 是整条链截止时刻：到点后不再开始补齐。"""
+        """worker.end_time 只约束定时轮：首轮补跑不受截止，第二轮到点后跳过。"""
         import asyncio
         from datetime import datetime
         from types import SimpleNamespace
@@ -168,9 +168,18 @@ class TestRemediationScheduler:
         )
         round_done.set()
         await scheduler.start()
+        # 启动首轮是补跑，不受 end_time 截止：即使已过 08:00 也必须执行
+        for _ in range(10):
+            if run.await_count >= 1:
+                break
+            await asyncio.sleep(0)
+        assert run.await_count == 1
+
+        # 第二轮（定时轮）已过 end_time：跳过执行，但 round_done 仍置位
+        round_done.set()
         for _ in range(5):
             await asyncio.sleep(0)
-        run.assert_not_awaited()
+        assert run.await_count == 1
         assert scheduler.round_done.is_set() is True
         await scheduler.stop()
 
