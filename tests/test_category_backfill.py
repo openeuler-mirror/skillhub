@@ -3,8 +3,8 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from src.ai import category_backfill
-from src.ai.category_backfill import BackfillStats, LockBusyError
+from src.jobs.remediation import category as category_backfill
+from src.jobs.remediation.category import BackfillStats, LockBusyError
 
 
 class AsyncContext:

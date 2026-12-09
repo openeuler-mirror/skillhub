@@ -77,34 +77,9 @@ services:
       SECURITY__SKILLSPECTOR_JENKINS_URL: ${SECURITY__SKILLSPECTOR_JENKINS_URL:-http://skillspector:8083}
       SECURITY__SKILLSPECTOR_JENKINS_USER: ${SECURITY__SKILLSPECTOR_JENKINS_USER:-admin}
       SECURITY__SKILLSPECTOR_JENKINS_TOKEN: ${SECURITY__SKILLSPECTOR_JENKINS_TOKEN:-}
-      # 后台定时 LLM 复核：每天 01:00-08:00（下方 TZ 为北京时间）复核数据库中
-      # 未复核过的 SkillSpector 风险项，剔除误报并回写审计结果。
-      # model/base_url/api_key 留空时复用 model.providers 当前 provider
-      # （默认 siliconflow / Qwen3.5-4B）；需要单独指定时再覆盖。
-      AUDIT_LLM_REVIEW__ENABLED: ${AUDIT_LLM_REVIEW__ENABLED:-true}
-      AUDIT_LLM_REVIEW__API_KEY: ${AUDIT_LLM_REVIEW__API_KEY:-}
-      AUDIT_LLM_REVIEW__START_TIME: "${AUDIT_LLM_REVIEW__START_TIME:-01:00}"
-      AUDIT_LLM_REVIEW__END_TIME: "${AUDIT_LLM_REVIEW__END_TIME:-08:00}"
-      AUDIT_LLM_REVIEW__CONCURRENCY: ${AUDIT_LLM_REVIEW__CONCURRENCY:-3}
-      AUDIT_LLM_REVIEW__MIN_CONFIDENCE: ${AUDIT_LLM_REVIEW__MIN_CONFIDENCE:-0.6}
-      AUDIT_LLM_REVIEW__MIN_FALSE_POSITIVE_CONFIDENCE: ${AUDIT_LLM_REVIEW__MIN_FALSE_POSITIVE_CONFIDENCE:-0.85}
-      AUDIT_LLM_REVIEW__MIN_FALSE_POSITIVE_CONFIDENCE_HIGH: ${AUDIT_LLM_REVIEW__MIN_FALSE_POSITIVE_CONFIDENCE_HIGH:-0.9}
-      AUDIT_LLM_REVIEW__MAX_OUTPUT_TOKENS: ${AUDIT_LLM_REVIEW__MAX_OUTPUT_TOKENS:-2048}
-      # 上下文：本地 repo 缓存优先，缺失时按 commit 拉取远端 raw，失败回退 snippet
-      AUDIT_LLM_REVIEW__CONTEXT_MODE: ${AUDIT_LLM_REVIEW__CONTEXT_MODE:-window}
-      AUDIT_LLM_REVIEW__WINDOW_LINES: ${AUDIT_LLM_REVIEW__WINDOW_LINES:-40}
-      AUDIT_LLM_REVIEW__REPO_CACHE_ROOT: ${AUDIT_LLM_REVIEW__REPO_CACHE_ROOT:-/opt/wittyhub/skill-repositories}
-      AUDIT_LLM_REVIEW__REMOTE_FETCH_ENABLED: ${AUDIT_LLM_REVIEW__REMOTE_FETCH_ENABLED:-true}
-      AUDIT_LLM_REVIEW__GITHUB_TOKEN: ${AUDIT_LLM_REVIEW__GITHUB_TOKEN:-}
-      AUDIT_LLM_REVIEW__GITCODE_TOKEN: ${AUDIT_LLM_REVIEW__GITCODE_TOKEN:-}
-      AUDIT_LLM_REVIEW__GITLAB_TOKEN: ${AUDIT_LLM_REVIEW__GITLAB_TOKEN:-}
-      AUDIT_LLM_REVIEW__GITEE_TOKEN: ${AUDIT_LLM_REVIEW__GITEE_TOKEN:-}
-      # 结果文件与慢调用/限流可观测性（RESULT_DIR 留空 = storage.local_path/logs）
-      AUDIT_LLM_REVIEW__RESULT_DIR: ${AUDIT_LLM_REVIEW__RESULT_DIR:-}
-      AUDIT_LLM_REVIEW__RESULT_KEEP_DAYS: ${AUDIT_LLM_REVIEW__RESULT_KEEP_DAYS:-30}
-      AUDIT_LLM_REVIEW__RESULT_MAX_FILES: ${AUDIT_LLM_REVIEW__RESULT_MAX_FILES:-200}
-      AUDIT_LLM_REVIEW__SLOW_LLM_SECONDS: ${AUDIT_LLM_REVIEW__SLOW_LLM_SECONDS:-30}
-      AUDIT_LLM_REVIEW__RATE_LIMIT_SLOW_WAIT_SECONDS: ${AUDIT_LLM_REVIEW__RATE_LIMIT_SLOW_WAIT_SECONDS:-30}
+      MODEL__PROVIDERS__DEEPSEEK__API_KEY: ${MODEL__PROVIDERS__DEEPSEEK__API_KEY:-}
+      MODEL__PROVIDERS__SILICONFLOW__API_KEY: ${MODEL__PROVIDERS__SILICONFLOW__API_KEY:-}
+      APP__ADMIN_API_TOKEN: ${APP__ADMIN_API_TOKEN:-}
       TZ: Asia/Shanghai
     volumes:
       - ../config.yaml:/app/config.yaml:ro
@@ -116,12 +91,85 @@ services:
         condition: service_healthy
       embedding:
         condition: service_healthy
+      skillspector:
+        condition: service_healthy        
     healthcheck:
       test: ["CMD", "python", "-c", "import httpx; httpx.get('http://localhost:8081/api/v1/health').raise_for_status()"]
       interval: 30s
       timeout: 10s
       retries: 3
       start_period: 40s
+    restart: unless-stopped
+
+  # 后台任务独立进程：一次性迁移、discover 定时调度、LLM 复核、
+  # Skillspector 采集器全部由此进程承载（单实例）。API 已不启动任何后台任务，
+  # 可安全多副本扩展。
+  worker:
+    build:
+      context: ..
+      dockerfile: deploy/worker/Dockerfile
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=256m,mode=1777
+    environment:
+      WITTYHUB_CONFIG: /app/config.yaml
+      PYTHONDONTWRITEBYTECODE: "1"
+      POSTGRES__HOST: db
+      POSTGRES__PORT: 5432
+      POSTGRES__USER: ${POSTGRES__USER:?POSTGRES__USER is required}
+      POSTGRES__PASSWORD: ${POSTGRES__PASSWORD:?POSTGRES__PASSWORD is required}
+      POSTGRES__DB: ${POSTGRES__DB:?POSTGRES__DB is required}
+      AI__EMBEDDING_HOST: http://embedding:8082
+      SECURITY__SKILLSPECTOR_JENKINS_URL: ${SECURITY__SKILLSPECTOR_JENKINS_URL:-http://skillspector:8083}
+      SECURITY__SKILLSPECTOR_JENKINS_USER: ${SECURITY__SKILLSPECTOR_JENKINS_USER:-admin}
+      SECURITY__SKILLSPECTOR_JENKINS_TOKEN: ${SECURITY__SKILLSPECTOR_JENKINS_TOKEN:-}
+      MODEL__PROVIDERS__DEEPSEEK__API_KEY: ${MODEL__PROVIDERS__DEEPSEEK__API_KEY:-}
+      MODEL__PROVIDERS__SILICONFLOW__API_KEY: ${MODEL__PROVIDERS__SILICONFLOW__API_KEY:-}
+      CRAWLER__GITHUB_TOKEN: ${CRAWLER__GITHUB_TOKEN:-}
+      CRAWLER__ATOMGIT_TOKEN: ${CRAWLER__ATOMGIT_TOKEN:-}
+      # 后台任务链中的 LLM 复核：随上一任务（license 全量重判）结束后立即
+      # 触发，与其它任务一样受 worker.end_time 截止（见 config.yaml 的 worker 段）。
+      # model/base_url/api_key 留空时复用 model.providers 当前 provider
+      # （默认 siliconflow / Qwen3.5-4B）；需要单独指定时再覆盖。
+      WORKER__AUDIT_LLM_REVIEW__ENABLED: ${WORKER__AUDIT_LLM_REVIEW__ENABLED:-true}
+      WORKER__AUDIT_LLM_REVIEW__API_KEY: ${WORKER__AUDIT_LLM_REVIEW__API_KEY:-}
+      WORKER__AUDIT_LLM_REVIEW__CONCURRENCY: ${WORKER__AUDIT_LLM_REVIEW__CONCURRENCY:-3}
+      WORKER__AUDIT_LLM_REVIEW__MIN_CONFIDENCE: ${WORKER__AUDIT_LLM_REVIEW__MIN_CONFIDENCE:-0.6}
+      WORKER__AUDIT_LLM_REVIEW__MIN_FALSE_POSITIVE_CONFIDENCE: ${WORKER__AUDIT_LLM_REVIEW__MIN_FALSE_POSITIVE_CONFIDENCE:-0.85}
+      WORKER__AUDIT_LLM_REVIEW__MIN_FALSE_POSITIVE_CONFIDENCE_HIGH: ${WORKER__AUDIT_LLM_REVIEW__MIN_FALSE_POSITIVE_CONFIDENCE_HIGH:-0.9}
+      WORKER__AUDIT_LLM_REVIEW__MAX_OUTPUT_TOKENS: ${WORKER__AUDIT_LLM_REVIEW__MAX_OUTPUT_TOKENS:-2048}
+      # 上下文：本地 repo 缓存优先，缺失时按 commit 拉取远端 raw，失败回退 snippet
+      WORKER__AUDIT_LLM_REVIEW__CONTEXT_MODE: ${WORKER__AUDIT_LLM_REVIEW__CONTEXT_MODE:-window}
+      WORKER__AUDIT_LLM_REVIEW__WINDOW_LINES: ${WORKER__AUDIT_LLM_REVIEW__WINDOW_LINES:-40}
+      WORKER__AUDIT_LLM_REVIEW__REPO_CACHE_ROOT: ${WORKER__AUDIT_LLM_REVIEW__REPO_CACHE_ROOT:-/opt/wittyhub/skill-repositories}
+      WORKER__AUDIT_LLM_REVIEW__REMOTE_FETCH_ENABLED: ${WORKER__AUDIT_LLM_REVIEW__REMOTE_FETCH_ENABLED:-true}
+      WORKER__AUDIT_LLM_REVIEW__GITHUB_TOKEN: ${WORKER__AUDIT_LLM_REVIEW__GITHUB_TOKEN:-}
+      WORKER__AUDIT_LLM_REVIEW__GITCODE_TOKEN: ${WORKER__AUDIT_LLM_REVIEW__GITCODE_TOKEN:-}
+      WORKER__AUDIT_LLM_REVIEW__GITLAB_TOKEN: ${WORKER__AUDIT_LLM_REVIEW__GITLAB_TOKEN:-}
+      WORKER__AUDIT_LLM_REVIEW__GITEE_TOKEN: ${WORKER__AUDIT_LLM_REVIEW__GITEE_TOKEN:-}
+      # 任务链统一触发/截止时刻（支持跨零点窗口）
+      WORKER__START_TIME: ${WORKER__START_TIME:-00:00}
+      WORKER__END_TIME: ${WORKER__END_TIME:-08:00}
+      WORKER__TIMEZONE: ${WORKER__TIMEZONE:-Asia/Shanghai}
+      # discover 扫描渠道过滤：只扫指定平台（逗号分隔，如 personal）；空 = 全部
+      WORKER__DISCOVER__PLATFORMS: ${WORKER__DISCOVER__PLATFORMS:-}
+      # 结果文件（所有任务共用）与慢调用/限流可观测性
+      # （RESULT_DIR 留空 = storage.local_path/logs）
+      WORKER__RESULT_DIR: ${WORKER__RESULT_DIR:-}
+      WORKER__RESULT_KEEP_DAYS: ${WORKER__RESULT_KEEP_DAYS:-30}
+      WORKER__AUDIT_LLM_REVIEW__SLOW_LLM_SECONDS: ${WORKER__AUDIT_LLM_REVIEW__SLOW_LLM_SECONDS:-30}
+      WORKER__AUDIT_LLM_REVIEW__RATE_LIMIT_SLOW_WAIT_SECONDS: ${WORKER__AUDIT_LLM_REVIEW__RATE_LIMIT_SLOW_WAIT_SECONDS:-30}
+      TZ: Asia/Shanghai
+    volumes:
+      - ../config.yaml:/app/config.yaml:ro
+      - /opt/wittyhub:/opt/wittyhub
+    networks:
+      - skillhub-network
+    depends_on:
+      db:
+        condition: service_healthy
+      embedding:
+        condition: service_healthy
     restart: unless-stopped
 
   web:
@@ -144,7 +192,6 @@ services:
     restart: unless-stopped
 
   skillspector:
-    profiles: ["skillspector"]
     build:
       context: ..
       dockerfile: deploy/skillspector/Dockerfile
@@ -152,12 +199,11 @@ services:
       - "8083:8083"
       - "50000:50000"
     environment:
-      # Jenkins 部署参数与大模型复核参数（admin 密码、模型、API Key、限流、
-      # 并发与超时等）统一由 config.yaml（WITTYHUB_CONFIG）管理：容器入口启动时
-      # 读取 security.skillspector_*，注入为 JENKINS_* / SKILLSPECTOR_* / OPENAI_*。
-      # 生产部署不依赖本文件；确需临时覆盖时可用 docker -e（仅当 config.yaml
-      # 对应值为空时生效，例如 OPENAI_API_KEY）。
       WITTYHUB_CONFIG: /app/config.yaml
+      SECURITY__SKILLSPECTOR_JENKINS_TOKEN: ${SECURITY__SKILLSPECTOR_JENKINS_TOKEN:-}
+      MODEL__PROVIDER: ${MODEL__PROVIDER:-siliconflow}
+      MODEL__PROVIDERS__DEEPSEEK__API_KEY: ${MODEL__PROVIDERS__DEEPSEEK__API_KEY:-}
+      MODEL__PROVIDERS__SILICONFLOW__API_KEY: ${MODEL__PROVIDERS__SILICONFLOW__API_KEY:-}
       TZ: Asia/Shanghai
     volumes:
       - ../config.yaml:/app/config.yaml:ro

@@ -9,7 +9,7 @@
 - 增量运行中，全量 fail-fast 提示稍后重试
 - 同一任务内部全量结束后的 NULL 尾扫复用已持有的锁
 
-批次三段式短事务（避免 embedding HTTP 120s 超时期间占用连接池）：
+批次三段式短事务（避免 embedding HTTP 200s 超时期间占用连接池）：
   ① 短会话读 (skill_id, 文本字段) → 关闭
   ② 无 DB 连接调 embedding 服务批量编码
   ③ 短会话按 skill_id 排序批量 UPDATE → commit → 关闭（排序写消除并发批间死锁）
@@ -116,12 +116,12 @@ async def _fetch_batch(
 ) -> list[EmbeddingTarget]:
     """使用 keyset pagination 短会话读取一批待编码行。
 
-    only_missing=True 时仅取 embedding IS NULL 且 risk_score IS NOT NULL 的行
-    （与 _vector_search 的可见口径一致：无风险分的行对语义搜索不可见，
-    无需消耗 embedding 计算）。
+    only_missing=True 时仅取 embedding IS NULL 且字段完备（is_complete）且未下架
+    （is_soft_deleted=false）的行（与 _vector_search 的可见口径一致：字段未完备或已
+    下架的行对语义搜索不可见，无需消耗 embedding 计算）。
     """
     target_cond = (
-        "embedding IS NULL AND risk_score IS NOT NULL"
+        "embedding IS NULL AND is_complete IS TRUE AND is_soft_deleted IS FALSE"
         if only_missing
         else "TRUE"
     )
@@ -156,7 +156,9 @@ async def _fetch_batch(
 
 async def _count_targets(only_missing: bool) -> int:
     cond = (
-        "embedding IS NULL AND risk_score IS NOT NULL" if only_missing else "TRUE"
+        "embedding IS NULL AND is_complete IS TRUE AND is_soft_deleted IS FALSE"
+        if only_missing
+        else "TRUE"
     )
     async with AsyncSessionLocal() as session:
         result = await session.execute(text(f"SELECT count(*) FROM skills WHERE {cond}"))
@@ -281,7 +283,7 @@ def _is_retriable_encode_failure(exc: Exception) -> bool:
       拆半隔离出坏行后其余行可正常入库。
 
     服务不可达（ConnectError）、HTTPStatusError、写库失败等与输入体量无关，
-    拆半只会放大失败面，保持整批跳过、由下轮增量自愈。
+    拆半只会放大失败面，保持整批跳过、由下轮增量补齐。
     """
     if isinstance(exc, httpx.TimeoutException):
         return True
@@ -321,7 +323,7 @@ async def _run_batches(
 
 
 async def embed_missing(batch_size: int = BATCH_SIZE) -> ReindexStats:
-    """增量补嵌入：仅处理 embedding IS NULL 且 risk_score IS NOT NULL 的行。
+    """增量补嵌入：仅处理 embedding IS NULL 且字段完备（is_complete）且未下架的行。
 
     锁被全量任务持有时抛 LockBusyError，由调用方决定跳过。
     """

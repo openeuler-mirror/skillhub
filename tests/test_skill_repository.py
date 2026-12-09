@@ -25,7 +25,8 @@ from src.skills.config import (
 )
 from src.skills import skill_manager
 from src.skills.openeuler_sig import _load_sig_mapping
-from src.skills.skill_manager import SkillManager, SkillRepositoryRequest
+from src.skills.schemas import SkillRepositoryRequest
+from src.skills.skill_manager import SkillManager
 from src.skills.skill_scanner import SkillScanner
 from src.skills.discover_requests import (
     PLATFORM_CHOICES,
@@ -34,11 +35,11 @@ from src.skills.discover_requests import (
     _normalize_platform,
     build_configured_discover_requests,
 )
-from src.ai import security_backfill
+from src.jobs.remediation import security as security_backfill
 from src.ai.category_classifier import (
     CATEGORY_RETRY_ATTEMPTS,
     CategoryClassificationError,
-    DeepSeekCategoryClassifier,
+    LLMCategoryClassifier,
 )
 from src.api.routes.health import router
 from src.api.routes.skills import list_skills
@@ -137,6 +138,7 @@ class TestSkillRepositoryUnit:
             tree_hash="old-tree",
             download_count=12,
             risk_score=77,
+            license_compliant=1,
         )
         scanned = SimpleNamespace(
             skill_repo_id=repo_id,
@@ -156,6 +158,7 @@ class TestSkillRepositoryUnit:
             extra_metadata={},
             content="# Updated",
             risk_score=10,
+            license_compliant=None,
             rating=None,
         )
         existing_result = MagicMock()
@@ -177,9 +180,92 @@ class TestSkillRepositoryUnit:
         assert "UPDATE skills SET" in str(compiled)
         assert "updated_at=" in str(compiled)
         assert compiled.params["download_count"] == 12
-        # 已审计的分数保留：不被新解析对象的 risk_score=10 覆盖
-        assert compiled.params["risk_score"] == 77
+        # 内容变化时写扫描实得分：新 tree_hash 对应新内容，不复用旧审计分
+        assert compiled.params["risk_score"] == 10
+        # 本轮未完成 license 增量判定（没有 _license_checked 标记）时，UPDATE
+        # 不触碰 license 两列，保留数据库已有结论。
+        assert "license_compliant" not in str(compiled)
         session.add.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_store_skills_updates_license_when_precheck_succeeded(self):
+        """discover 增量判定得到确定结论时，license 两列随内容更新一起落库。"""
+        repo_id = uuid.uuid4()
+        skill_id = "github:acme/example/example-skill"
+        existing = SimpleNamespace(
+            id=uuid.uuid4(),
+            skill_repo_id=repo_id,
+            skill_id=skill_id,
+            commit_id="old-commit",
+            tree_hash="old-tree",
+            download_count=12,
+            risk_score=77,
+            license="Apache-2.0",
+            license_compliant=0,
+        )
+        scanned = SimpleNamespace(
+            skill_repo_id=repo_id,
+            skill_id=skill_id,
+            name="example-skill",
+            description="Updated description",
+            version=None,
+            commit_id="new-commit",
+            tree_hash="new-tree",
+            author="acme",
+            source="github",
+            source_url="https://github.com/acme/example",
+            repo_url="https://github.com/acme/example",
+            category="Development",
+            tags=["example"],
+            platform="personal",
+            extra_metadata={},
+            content="# Updated",
+            risk_score=10,
+            license="MIT",
+            license_compliant=1,
+            rating=None,
+        )
+        # SkillScanner 在增量判定成功时设置的标记
+        setattr(scanned, "_license_checked", True)
+
+        existing_result = MagicMock()
+        existing_result.scalars.return_value.all.return_value = [existing]
+        versions_result = MagicMock()
+        versions_result.scalars.return_value.all.return_value = []
+        session = AsyncMock()
+        session.execute.side_effect = [existing_result, MagicMock(), versions_result]
+
+        await SkillRepository(session).store_skills_and_versions(
+            repo_id,
+            [scanned],
+            [],
+            commit=False,
+        )
+
+        update_statement = session.execute.await_args_list[1].args[0]
+        compiled = update_statement.compile(dialect=postgresql.dialect())
+        assert compiled.params["license"] == "MIT"
+        assert compiled.params["license_compliant"] == 1
+
+    def test_is_skill_complete_hides_non_compliant_license(self):
+        """license_compliant==0（已判不合规）视为不完备；1/NULL 不额外拦截。"""
+        from src.skills.skill_readiness import is_skill_complete
+
+        assert is_skill_complete(
+            {"risk_score": 10, "category": "Development", "license_compliant": 0}
+        ) is False
+        assert is_skill_complete(
+            {"risk_score": 10, "category": "Development", "license_compliant": 1}
+        ) is True
+        assert is_skill_complete(
+            {"risk_score": 10, "category": "Development", "license_compliant": None}
+        ) is True
+        assert is_skill_complete(
+            {"risk_score": 10, "category": "", "license_compliant": 1}
+        ) is False
+        assert is_skill_complete(
+            {"risk_score": None, "category": "Development", "license": "MIT"}
+        ) is False
 
     @pytest.mark.asyncio
     async def test_store_skills_skips_unchanged_existing_skill(self):
@@ -192,6 +278,7 @@ class TestSkillRepositoryUnit:
             commit_id="old-commit",
             tree_hash="same-tree",
             download_count=12,
+            is_soft_deleted=False,
         )
         scanned = SimpleNamespace(
             skill_repo_id=repo_id,
@@ -331,6 +418,8 @@ class TestSkillRepositoryUnit:
             extra_metadata={},
             content=None,
             risk_score=10,
+            license="MIT",
+            license_compliant=1,
             download_count=3,
             _period_downloads=None,
             rating=None,
@@ -391,7 +480,7 @@ class TestSkillRepositoryUnit:
 
         _git(tmp_path, "init")
         _git(tmp_path, "config", "user.email", "tests@example.com")
-        _git(tmp_path, "config", "user.name", "WittyHub Tests")
+        _git(tmp_path, "config", "user.name", "SkillHub Tests")
         _git(tmp_path, "add", ".")
         _git(tmp_path, "commit", "-m", "add excluded skills")
 
@@ -409,7 +498,7 @@ class TestSkillRepositoryUnit:
 
         _git(tmp_path, "init")
         _git(tmp_path, "config", "user.email", "tests@example.com")
-        _git(tmp_path, "config", "user.name", "WittyHub Tests")
+        _git(tmp_path, "config", "user.name", "SkillHub Tests")
         _git(tmp_path, "add", ".")
         _git(tmp_path, "commit", "-m", "add skills")
 
@@ -436,7 +525,7 @@ class TestSkillRepositoryUnit:
 
         _git(tmp_path, "init")
         _git(tmp_path, "config", "user.email", "tests@example.com")
-        _git(tmp_path, "config", "user.name", "WittyHub Tests")
+        _git(tmp_path, "config", "user.name", "SkillHub Tests")
         _git(tmp_path, "add", ".")
         _git(tmp_path, "commit", "-m", "add skills")
 
@@ -452,8 +541,8 @@ class TestSkillRepositoryUnit:
         assert manager.workspace_base == tmp_path.resolve()
 
     def test_skillcrawler_platform_choices_use_catalog_groups(self):
-        assert PLATFORM_CHOICES == ("community", "enterprise", "personal")
-        with pytest.raises(ValueError, match="expected community"):
+        assert PLATFORM_CHOICES == ("personal", "community", "enterprise")
+        with pytest.raises(ValueError, match="expected personal"):
             _normalize_platform("openeuler")
 
     def test_single_skill_yaml_builds_repo_and_skill_requests(self, tmp_path):
@@ -702,7 +791,7 @@ repositories:
         repository.mkdir()
         _git(repository, "init")
         _git(repository, "config", "user.email", "tests@example.com")
-        _git(repository, "config", "user.name", "WittyHub Tests")
+        _git(repository, "config", "user.name", "SkillHub Tests")
 
         skill_dir = repository / "skills" / "a"
         skill_dir.mkdir(parents=True)
@@ -758,7 +847,7 @@ repositories:
         repository.mkdir()
         _git(repository, "init")
         _git(repository, "config", "user.email", "tests@example.com")
-        _git(repository, "config", "user.name", "WittyHub Tests")
+        _git(repository, "config", "user.name", "SkillHub Tests")
 
         tagged_dir = repository / "skill"
         tagged_dir.mkdir(parents=True)
@@ -834,7 +923,7 @@ repositories:
         repository.mkdir()
         _git(repository, "init")
         _git(repository, "config", "user.email", "tests@example.com")
-        _git(repository, "config", "user.name", "WittyHub Tests")
+        _git(repository, "config", "user.name", "SkillHub Tests")
 
         skill_dir = repository / "skills" / "skill-1"
         skill_dir.mkdir(parents=True)
@@ -895,7 +984,7 @@ repositories:
         repository.mkdir()
         _git(repository, "init")
         _git(repository, "config", "user.email", "tests@example.com")
-        _git(repository, "config", "user.name", "WittyHub Tests")
+        _git(repository, "config", "user.name", "SkillHub Tests")
 
         skill_dir = repository / "skills" / "skill-1"
         skill_dir.mkdir(parents=True)
@@ -972,7 +1061,7 @@ repositories:
         repository.mkdir()
         _git(repository, "init")
         _git(repository, "config", "user.email", "tests@example.com")
-        _git(repository, "config", "user.name", "WittyHub Tests")
+        _git(repository, "config", "user.name", "SkillHub Tests")
 
         skill_dir = repository / "skills" / "skill-1"
         skill_dir.mkdir(parents=True)
@@ -1043,7 +1132,7 @@ repositories:
         repository.mkdir()
         _git(repository, "init")
         _git(repository, "config", "user.email", "tests@example.com")
-        _git(repository, "config", "user.name", "WittyHub Tests")
+        _git(repository, "config", "user.name", "SkillHub Tests")
 
         # commit 1: 仅 skill-1（无 version）
         skill1_dir = repository / "skills" / "skill-1"
@@ -1137,7 +1226,7 @@ repositories:
         repository.mkdir()
         _git(repository, "init")
         _git(repository, "config", "user.email", "tests@example.com")
-        _git(repository, "config", "user.name", "WittyHub Tests")
+        _git(repository, "config", "user.name", "SkillHub Tests")
 
         skill_dir = repository / "skills" / "my-skill"
         skill_dir.mkdir(parents=True)
@@ -1192,7 +1281,7 @@ repositories:
         repository.mkdir()
         _git(repository, "init")
         _git(repository, "config", "user.email", "tests@example.com")
-        _git(repository, "config", "user.name", "WittyHub Tests")
+        _git(repository, "config", "user.name", "SkillHub Tests")
 
         skill_dir = repository / "skills" / "my-skill"
         skill_dir.mkdir(parents=True)
@@ -1243,7 +1332,7 @@ repositories:
         repository.mkdir()
         _git(repository, "init")
         _git(repository, "config", "user.email", "tests@example.com")
-        _git(repository, "config", "user.name", "WittyHub Tests")
+        _git(repository, "config", "user.name", "SkillHub Tests")
 
         skill_dir = repository / "skills" / "production-skill"
         skill_dir.mkdir(parents=True)
@@ -1312,7 +1401,7 @@ repositories:
         repository.mkdir()
         _git(repository, "init")
         _git(repository, "config", "user.email", "tests@example.com")
-        _git(repository, "config", "user.name", "WittyHub Tests")
+        _git(repository, "config", "user.name", "SkillHub Tests")
 
         fixtures = {
             "with-both": (
@@ -1466,20 +1555,19 @@ repositories:
         migrated = executed[0].compile(dialect=postgresql.dialect()).params
         assert migrated["platform"] == "community"
 
-    async def test_delete_removed_catalog_repos_deletes_moved_community_author(self):
+    async def test_hide_removed_catalog_repos_hides_moved_community_author(self):
         """community 仓库从旧 SIG 挪到新 SIG：数据库记录的 (platform, author,
-        repo_name) 组合在 catalog 期望集合中已不存在，按交集删除旧归属，
+        repo_name) 组合在 catalog 期望集合中已不存在，按交集隐藏旧归属，
         供后续扫描重建到新归属。"""
 
         session = MagicMock()
         skill_repository = MagicMock()
         skill_repository.session = session
         repo_repository = MagicMock()
-        repo_repository.delete_skill_repositories = AsyncMock()
+        repo_repository.soft_delete_skill_repositories = AsyncMock()
         repo_repository.reconcile_skill_nums = AsyncMock(return_value=0)
         contributor_repository = MagicMock()
         contributor_repository.reconcile_skill_counts = AsyncMock(return_value=0)
-        contributor_repository.delete_contributors_without_skills = AsyncMock(return_value=0)
         manager = SkillManager(skill_repository, repo_repository, contributor_repository)
 
         moved_request = SkillRepositoryRequest(
@@ -1516,28 +1604,27 @@ repositories:
             ]
         )
 
-        deleted = await manager.delete_removed_catalog_repos(
+        hidden = await manager.hide_removed_catalog_repos(
             [moved_request, stayed_request]
         )
 
-        assert deleted == 1
-        repo_repository.delete_skill_repositories.assert_awaited_once()
-        removed_ids = repo_repository.delete_skill_repositories.await_args.args[0]
+        assert hidden == 1
+        repo_repository.soft_delete_skill_repositories.assert_awaited_once()
+        removed_ids = repo_repository.soft_delete_skill_repositories.await_args.args[0]
         assert removed_ids == [1]
 
-    async def test_delete_removed_catalog_repos_uses_url_owner_for_non_community(self):
+    async def test_hide_removed_catalog_repos_uses_url_owner_for_non_community(self):
         """非 community 仓库的 (author, repo_name) 中 author 取 URL owner，
-        URL 未变则归属未变，不会被误删。"""
+        URL 未变则归属未变，不会被误隐藏。"""
 
         session = MagicMock()
         skill_repository = MagicMock()
         skill_repository.session = session
         repo_repository = MagicMock()
-        repo_repository.delete_skill_repositories = AsyncMock()
+        repo_repository.soft_delete_skill_repositories = AsyncMock()
         repo_repository.reconcile_skill_nums = AsyncMock(return_value=0)
         contributor_repository = MagicMock()
         contributor_repository.reconcile_skill_counts = AsyncMock(return_value=0)
-        contributor_repository.delete_contributors_without_skills = AsyncMock(return_value=0)
         manager = SkillManager(skill_repository, repo_repository, contributor_repository)
 
         request = SkillRepositoryRequest(
@@ -1559,10 +1646,64 @@ repositories:
             ]
         )
 
-        deleted = await manager.delete_removed_catalog_repos([request])
+        hidden = await manager.hide_removed_catalog_repos([request])
 
-        assert deleted == 0
-        repo_repository.delete_skill_repositories.assert_not_called()
+        assert hidden == 0
+        repo_repository.soft_delete_skill_repositories.assert_not_called()
+
+    async def test_hide_removed_catalog_repos_scoped_to_platforms(self):
+        """platforms 过滤时删除差集只在活动渠道内计算：personal 内真正消失的
+        仓库仍被隐藏，community 仓库即便不在期望集合也不被误删。"""
+
+        session = MagicMock()
+        skill_repository = MagicMock()
+        skill_repository.session = session
+        repo_repository = MagicMock()
+        repo_repository.soft_delete_skill_repositories = AsyncMock()
+        repo_repository.reconcile_skill_nums = AsyncMock(return_value=0)
+        contributor_repository = MagicMock()
+        contributor_repository.reconcile_skill_counts = AsyncMock(return_value=0)
+        manager = SkillManager(skill_repository, repo_repository, contributor_repository)
+
+        stayed_request = SkillRepositoryRequest(
+            url="https://github.com/alice/tools",
+            platform="personal",
+        )
+        normalized = manager._normalize_repository_request(stayed_request)
+        stayed_repo_name = manager._derive_repo_name(normalized)
+        stayed_author = manager._derive_catalog_author(normalized)
+
+        repo_repository.list_skill_repositories = AsyncMock(
+            return_value=[
+                SimpleNamespace(
+                    id=1,
+                    repo_name=stayed_repo_name,
+                    platform="personal",
+                    author=stayed_author,
+                ),
+                SimpleNamespace(
+                    id=2,
+                    repo_name="bob_other",
+                    platform="personal",
+                    author="bob",
+                ),
+                SimpleNamespace(
+                    id=3,
+                    repo_name="acme_tools",
+                    platform="community",
+                    author="sig-demo",
+                ),
+            ]
+        )
+
+        hidden = await manager.hide_removed_catalog_repos(
+            [stayed_request], platforms=["personal"]
+        )
+
+        assert hidden == 1
+        repo_repository.soft_delete_skill_repositories.assert_awaited_once()
+        removed_ids = repo_repository.soft_delete_skill_repositories.await_args.args[0]
+        assert removed_ids == [2]
 
     async def test_sync_catalog_source_skips_when_platform_unchanged(self):
         """Issue #9: no migration (and no writes) when the catalog view matches."""
@@ -1615,7 +1756,7 @@ repositories:
         stats = security_backfill.SecurityBackfillStats(total=1)
 
         with patch(
-            "src.ai.security_backfill.trigger_existing_skill_audit",
+            "src.jobs.remediation.security.trigger_existing_skill_audit",
             AsyncMock(
                 return_value=SimpleNamespace(
                     details={
@@ -1658,7 +1799,7 @@ repositories:
         stats = security_backfill.SecurityBackfillStats(total=1)
 
         with patch(
-            "src.ai.security_backfill.trigger_existing_skill_audit",
+            "src.jobs.remediation.security.trigger_existing_skill_audit",
             AsyncMock(
                 return_value=SimpleNamespace(
                     details={
@@ -1693,7 +1834,7 @@ repositories:
             patch.object(
                 SkillManager,
                 "_discover_skills",
-                AsyncMock(return_value=([], [], "c" * 40)),
+                AsyncMock(return_value=([], [], "c" * 40, [])),
             ),
             patch.object(
                 SkillManager,
@@ -1712,6 +1853,7 @@ repositories:
             [],
             [],
             commit=False,
+            all_tags=[],
         )
         repo_repository.update_skill_repository.assert_awaited_once_with(
             repo.id,
@@ -1753,13 +1895,15 @@ repositories:
             author="wordpress",
             source="github",
             platform="enterprise",
+            is_complete=True,
+            is_soft_deleted=False,
         )
 
         with (
             patch.object(
                 SkillManager,
                 "_discover_skills",
-                AsyncMock(return_value=([scanned_skill], [], "c" * 40)),
+                AsyncMock(return_value=([scanned_skill], [], "c" * 40, [])),
             ),
             patch.object(
                 SkillManager,
@@ -1847,7 +1991,7 @@ repositories:
             patch.object(
                 SkillManager,
                 "_discover_skills",
-                AsyncMock(return_value=(scanned_skills, [], "c" * 40)),
+                AsyncMock(return_value=(scanned_skills, [], "c" * 40, [])),
             ),
             patch.object(SkillManager, "_store_to_security_audits", AsyncMock()),
         ):
@@ -2170,7 +2314,7 @@ repositories:
 
 
 class TestReconcileSkillStatistics:
-    """扫描落库后的统计自愈：contributors.skill_count / skill_repos.skill_num。"""
+    """扫描落库后的统计重算：contributors.skill_count / skill_repos.skill_num。"""
 
     def _make_manager(self, repo_repository, contributor_repository):
         return SkillManager(MagicMock(), repo_repository, contributor_repository)
@@ -2200,7 +2344,7 @@ class TestReconcileSkillStatistics:
         repo_repo.reconcile_skill_nums.side_effect = RuntimeError("boom")
         manager = self._make_manager(repo_repo, None)
 
-        # 不应抛异常：扫描结果已提交，统计自愈失败只告警
+        # 不应抛异常：扫描结果已提交，统计重算失败只告警
         await manager._reconcile_skill_statistics()
 
 
@@ -2329,11 +2473,35 @@ class TestExtractDeclaredTags:
 
 
 class TestGitOperationsTags:
+    @pytest.mark.parametrize(
+        ("version_text", "expected"),
+        [
+            ("git version 2.32.1 (Apple Git-133)", False),
+            ("git version 2.35.9", False),
+            ("git version 2.36.0", True),
+            ("git version 2.43.0.windows.1", True),
+        ],
+    )
+    def test_fetch_refetch_version_gate(self, monkeypatch, version_text, expected):
+        """--refetch 只在 Git >= 2.36 时启用，旧版本走兼容路径。"""
+        from src.utils import git_operations
+
+        git_operations._git_supports_fetch_refetch.cache_clear()
+        monkeypatch.setattr(
+            git_operations.subprocess,
+            "run",
+            lambda *args, **kwargs: SimpleNamespace(stdout=version_text),
+        )
+        try:
+            assert git_operations._git_supports_fetch_refetch() is expected
+        finally:
+            git_operations._git_supports_fetch_refetch.cache_clear()
+
     def _init_repository(self, path: Path) -> None:
         path.mkdir(parents=True)
         _git(path, "init")
         _git(path, "config", "user.email", "tests@example.com")
-        _git(path, "config", "user.name", "WittyHub Tests")
+        _git(path, "config", "user.name", "SkillHub Tests")
 
     def test_tag_sort_key_orders_versions_naturally(self):
 
@@ -2543,9 +2711,10 @@ class TestGitOperationsTags:
         assert _git(clone_dir, "tag").splitlines() == []
 
         git_ops = GitOperations(github_token=None, max_tags_per_repo=2)
-        tags = git_ops._get_repository_latest_tags(clone_dir, f"file://{origin}", None)
+        latest_tags, all_tags = git_ops._get_repository_latest_tags(clone_dir, f"file://{origin}", None)
 
-        assert tags == ["v2.0.0", "v1.0.1"]
+        assert latest_tags == ["v2.0.0", "v1.0.1"]
+        assert all_tags == ["v2.0.0", "v1.0.1", "v1.0.0"]
         # Only the selected tags land in the clone; v1.0.0 must stay unfetched.
         local_tags = _git(clone_dir, "tag").splitlines()
         assert local_tags == ["v1.0.1", "v2.0.0"]
@@ -2577,9 +2746,10 @@ class TestGitOperationsTags:
         )
 
         git_ops = GitOperations(github_token=None, max_tags_per_repo=2)
-        tags = git_ops._get_repository_latest_tags(clone_dir, f"file://{origin}", None)
+        latest_tags, all_tags = git_ops._get_repository_latest_tags(clone_dir, f"file://{origin}", None)
 
-        assert tags == ["stable-summer", "release-final"]
+        assert latest_tags == ["stable-summer", "release-final"]
+        assert all_tags == ["stable-summer", "release-final", "v99.0.0"]
         assert _git(clone_dir, "tag").splitlines() == ["release-final", "stable-summer"]
 
     def test_get_repository_latest_tags_cleans_orphaned_packs_on_failure(self, tmp_path):
@@ -2604,9 +2774,10 @@ class TestGitOperationsTags:
             GitOperations, "_run_git_command_with_auth_retry",
             side_effect=subprocess.TimeoutExpired(cmd="git", timeout=1),
         ):
-            tags = git_ops._get_repository_latest_tags(clone_dir, str(origin), None)
+            latest_tags, all_tags = git_ops._get_repository_latest_tags(clone_dir, str(origin), None)
 
-        assert tags == []
+        assert latest_tags == []
+        assert all_tags == []
         assert not orphaned.exists()
 
 
@@ -2615,7 +2786,7 @@ class TestGitOperationsMaterialize:
         path.mkdir(parents=True)
         _git(path, "init")
         _git(path, "config", "user.email", "tests@example.com")
-        _git(path, "config", "user.name", "WittyHub Tests")
+        _git(path, "config", "user.name", "SkillHub Tests")
 
     def test_materialize_skill_objects_fetches_missing_blobs(self, tmp_path):
 
@@ -2645,23 +2816,24 @@ class TestGitOperationsMaterialize:
              f"origin", f"{older_commit}")
 
         def blobs_missing(repo: Path, ref: str, path: str) -> bool:
-            objects = _git(
-                repo, "ls-tree", "-r",
-                "--format=%(objectname) %(objecttype)", ref, "--", path,
-            ).splitlines()
-            shas = [line.split()[0] for line in objects if line.split()[1] == "blob"]
-            # Query existence without triggering a lazy fetch.
-            result = subprocess.run(
-                ["git", "-C", str(repo), "cat-file", "--batch-check"],
-                input="\n".join(shas) + "\n",
-                capture_output=True, text=True,
-                env={
-                    **os.environ,
-                    "GIT_TERMINAL_PROMPT": "0",
-                    "GIT_NO_LAZY_FETCH": "1",
-                },
-            )
-            return " missing" in result.stdout
+            objects = _git(repo, "ls-tree", "-r", ref, "--", path).splitlines()
+            shas = [
+                parts[2]
+                for line in objects
+                if len(parts := line.split("\t", 1)[0].split()) >= 3
+                and parts[1] == "blob"
+            ]
+            # ``--batch-all-objects`` 只枚举本地对象库，不会触发 promisor
+            # 懒拉取；比依赖 GIT_NO_LAZY_FETCH（Git 2.41+ 才支持）更兼容旧版本。
+            local = subprocess.run(
+                ["git", "-C", str(repo), "cat-file", "--batch-check", "--batch-all-objects"],
+                capture_output=True,
+                text=True,
+                check=True,
+                env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+            ).stdout
+            present = {line.split()[0] for line in local.splitlines() if line.strip()}
+            return any(sha not in present for sha in shas)
 
         assert blobs_missing(clone_dir, older_commit, ".agents/skills/demo")
 
@@ -2681,7 +2853,7 @@ class TestGitOperationsMaterialize:
         (tmp_path / ".git").mkdir()
         git_ops = GitOperations(github_token=None)
 
-        listing = "aaa111 blob 3\nbbb222 blob 4\nccc333 tree 1\n"
+        listing = "100644 blob aaa111\tone.md\n100644 blob bbb222\ttwo.md\n040000 tree ccc333\tsub\n"
         failure = subprocess.CalledProcessError(
             128, ["git", "cat-file", "--batch-check"],
             output="", stderr="OpenSSL SSL_connect: SSL_ERROR_SYSCALL",
@@ -2690,7 +2862,6 @@ class TestGitOperationsMaterialize:
             args=[], returncode=0,
             stdout="aaa111 blob 3\nbbb222 blob 4\n", stderr="",
         )
-
         caplog.set_level(logging.WARNING, logger="src.utils.git_operations")
         with (
             # 首次调用为 cat-file -e 存在性检查，其后为 ls-tree 列举
@@ -2756,22 +2927,25 @@ class TestGitOperationsMaterialize:
         assert "does not exist" in caplog.text
 
 
-class TestDeepSeekCategoryClassifier:
+class TestLLMCategoryClassifier:
     @staticmethod
     def _make_classifier():
         with patch(
             "src.ai.category_classifier.load_skill_categories",
             return_value=["Development and Build", "others"],
         ):
-            return DeepSeekCategoryClassifier(repository_path=None)
+            classifier = LLMCategoryClassifier(repository_path=None)
+        # 配置中的 API Key 由 deploy/.env 注入，单测显式给值避免依赖环境
+        classifier.api_key = "test-key"
+        return classifier
 
     def test_classify_retries_transient_timeout_then_succeeds(self):
 
         classifier = self._make_classifier()
         with (
             patch.object(
-                DeepSeekCategoryClassifier,
-                "_call_deepseek",
+                LLMCategoryClassifier,
+                "_call_llm",
                 side_effect=[
                     httpx.ReadTimeout("The read operation timed out"),
                     "Development and Build",
@@ -2796,12 +2970,12 @@ class TestDeepSeekCategoryClassifier:
         classifier = self._make_classifier()
         with (
             patch.object(
-                DeepSeekCategoryClassifier,
-                "_call_deepseek",
+                LLMCategoryClassifier,
+                "_call_llm",
                 side_effect=httpx.ReadTimeout("The read operation timed out"),
             ) as call_mock,
             patch.object(
-                DeepSeekCategoryClassifier,
+                LLMCategoryClassifier,
                 "_normalize_category",
                 # 第一次调用（入口校验）判非法以进入 LLM 路径，
                 # 第二次调用（降级校验）归一为合法标准分类
@@ -2826,8 +3000,8 @@ class TestDeepSeekCategoryClassifier:
         classifier = self._make_classifier()
         with (
             patch.object(
-                DeepSeekCategoryClassifier,
-                "_call_deepseek",
+                LLMCategoryClassifier,
+                "_call_llm",
                 side_effect=httpx.ReadTimeout("The read operation timed out"),
             ) as call_mock,
             patch("src.ai.category_classifier.time.sleep"),
@@ -2848,8 +3022,8 @@ class TestDeepSeekCategoryClassifier:
         classifier = self._make_classifier()
         with (
             patch.object(
-                DeepSeekCategoryClassifier,
-                "_call_deepseek",
+                LLMCategoryClassifier,
+                "_call_llm",
                 side_effect=RuntimeError("invalid api key"),
             ) as call_mock,
             patch("src.ai.category_classifier.time.sleep") as sleep_mock,
@@ -2875,10 +3049,10 @@ class TestDeepSeekCategoryClassifier:
             "boom", request=request, response=httpx.Response(401, request=request)
         )
 
-        assert DeepSeekCategoryClassifier._is_transient_error(httpx.ReadTimeout("t")) is True
-        assert DeepSeekCategoryClassifier._is_transient_error(server_error) is True
-        assert DeepSeekCategoryClassifier._is_transient_error(auth_error) is False
-        assert DeepSeekCategoryClassifier._is_transient_error(RuntimeError("x")) is False
+        assert LLMCategoryClassifier._is_transient_error(httpx.ReadTimeout("t")) is True
+        assert LLMCategoryClassifier._is_transient_error(server_error) is True
+        assert LLMCategoryClassifier._is_transient_error(auth_error) is False
+        assert LLMCategoryClassifier._is_transient_error(RuntimeError("x")) is False
 
 
 class TestSearchService:
@@ -3014,7 +3188,7 @@ class TestAsyncNonBlocking:
 
 
 class TestDeleteCleanup:
-    """删除仓库/技能时的软关联清理与统计自愈。"""
+    """删除仓库/技能时的软关联清理与统计重算。"""
 
     async def test_delete_skill_repositories_cleans_skill_and_version_soft_links(self):
         skill_one, skill_two, version_one = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
@@ -3023,6 +3197,9 @@ class TestDeleteCleanup:
             side_effect=[
                 SimpleNamespace(all=lambda: [(skill_one,), (skill_two,)]),
                 SimpleNamespace(all=lambda: [(version_one,)]),
+                # 先删 skill_versions、再删 skills，最后删 skill_repos
+                SimpleNamespace(rowcount=1),
+                SimpleNamespace(rowcount=2),
                 SimpleNamespace(rowcount=1),
             ]
         )
@@ -3063,6 +3240,89 @@ class TestDeleteCleanup:
         assert set(related_mock.await_args.args[0]) == {
             skill_uuid, version_one, version_two,
         }
+
+    async def test_store_skills_cleans_removed_version_soft_links(self):
+        """扫描 diff 删除已消失的 tag 版本时，同步清理其软关联记录。"""
+        version_uuid = uuid.uuid4()
+        existing_version = SimpleNamespace(
+            id=version_uuid,
+            skill_id="acme/skill",
+            version="1.0.0",
+            extra_metadata={"version_source": "tag"},
+        )
+        session = AsyncMock()
+        empty_skills = MagicMock()
+        empty_skills.scalars.return_value.all.return_value = []
+        existing_versions = MagicMock()
+        existing_versions.scalars.return_value.all.return_value = [existing_version]
+        session.execute.side_effect = [
+            empty_skills,
+            existing_versions,
+            SimpleNamespace(rowcount=1),
+        ]
+        related_mock = AsyncMock()
+        with patch(
+            "src.models.repository.SkillRepository.delete_skill_related_records",
+            related_mock,
+        ):
+            await SkillRepository(session).store_skills_and_versions(
+                uuid.uuid4(), [], [], commit=False,
+            )
+
+        related_mock.assert_awaited_once_with([version_uuid])
+
+    async def test_store_skills_keeps_tag_outside_scan_window(self):
+        """tag 落在 top-N 扫描窗口之外但仍存在于全量 tag 名单 → 不删除。"""
+        version_uuid = uuid.uuid4()
+        existing_version = SimpleNamespace(
+            id=version_uuid,
+            skill_id="acme/skill",
+            version="1.0.0",
+            extra_metadata={"version_source": "tag"},
+        )
+        session = AsyncMock()
+        empty_skills = MagicMock()
+        empty_skills.scalars.return_value.all.return_value = []
+        existing_versions = MagicMock()
+        existing_versions.scalars.return_value.all.return_value = [existing_version]
+        session.execute.side_effect = [
+            empty_skills,
+            existing_versions,
+        ]
+        related_mock = AsyncMock()
+        with patch(
+            "src.models.repository.SkillRepository.delete_skill_related_records",
+            related_mock,
+        ):
+            await SkillRepository(session).store_skills_and_versions(
+                uuid.uuid4(), [], [], commit=False, all_tags=["1.0.0", "2.0.0"],
+            )
+
+        related_mock.assert_not_called()
+
+    async def test_delete_dangling_audits_removes_orphaned_audits(self):
+        audit_one, audit_two = uuid.uuid4(), uuid.uuid4()
+        session = AsyncMock()
+        session.execute = AsyncMock(
+            side_effect=[
+                SimpleNamespace(all=lambda: [(audit_one,), (audit_two,)]),
+                SimpleNamespace(rowcount=2),
+            ]
+        )
+        deleted = await SkillRepository(session).delete_dangling_audits(commit=False)
+
+        assert deleted == 2
+        session.flush.assert_awaited_once()
+        session.commit.assert_not_called()
+
+    async def test_delete_dangling_audits_noop_when_none(self):
+        session = AsyncMock()
+        session.execute = AsyncMock(side_effect=[SimpleNamespace(all=lambda: [])])
+        deleted = await SkillRepository(session).delete_dangling_audits(commit=False)
+
+        assert deleted == 0
+        # 只查悬空 id 一次，未执行删除
+        assert session.execute.await_count == 1
 
     async def test_delete_skill_repository_reconciles_statistics(self):
         manager = SkillManager(MagicMock(), AsyncMock())
@@ -3200,6 +3460,28 @@ class TestSkillUrlContribution:
         with pytest.raises(ValueError, match="skill_name and skill_url"):
             build_configured_discover_requests(repository_path=tmp_path)
 
+    def test_build_requests_filters_by_platforms(self, tmp_path):
+        """platforms 过滤时只构建指定渠道的请求，config_keys 同步收窄。"""
+        personal_file = tmp_path / "personal" / "alice" / "skill.yaml"
+        personal_file.parent.mkdir(parents=True)
+        personal_file.write_text(
+            "skill_repos:\n  - url: https://github.com/alice/tools.git\n",
+            encoding="utf-8",
+        )
+        community_file = tmp_path / "community" / "sig-demo" / "skill.yaml"
+        community_file.parent.mkdir(parents=True)
+        community_file.write_text(
+            "skill_repos:\n  - url: https://github.com/acme/tools.git\n",
+            encoding="utf-8",
+        )
+
+        requests, config_keys = build_configured_discover_requests(
+            repository_path=tmp_path, platforms=["personal"]
+        )
+
+        assert config_keys == ["personal"]
+        assert [request.platform for request in requests] == ["personal"]
+
     async def test_configured_discover_skill_paths_restricts_scan_scope(self):
         """URL 方式贡献：请求 skill_paths 非空时只扫描登记的 SKILL.md。"""
 
@@ -3247,7 +3529,7 @@ class TestSkillUrlContribution:
         repository.mkdir()
         _git(repository, "init")
         _git(repository, "config", "user.email", "tests@example.com")
-        _git(repository, "config", "user.name", "WittyHub Tests")
+        _git(repository, "config", "user.name", "SkillHub Tests")
 
         for name in ("one", "two"):
             skill_dir = repository / "skills" / name

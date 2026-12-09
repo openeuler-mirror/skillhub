@@ -13,6 +13,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 from typing import Any
@@ -27,6 +28,11 @@ DEFAULT_MAX_TOKENS = 128
 DEFAULT_TEMPERATURE = 0.0
 
 _async_client: httpx.AsyncClient | None = None
+
+# 全局 LLM 调用互斥：audit 复核 / remediation 分类 / 搜索翻译等共享同一把
+# 信号量，避免同一时刻并发调用 LLM（provider 侧限流与本地资源更可控）。
+# Semaphore(1) = 全局串行；放开并发改为 Semaphore(N) 即可。
+LLM_SLOTS = asyncio.Semaphore(1)
 
 
 def _chat_url(base_url: str | None = None) -> str:
@@ -155,32 +161,33 @@ async def chat_completion(
         enable_thinking=enable_thinking,
         response_format=response_format,
     )
-    started_at = time.perf_counter()
     status: int | str = "request_error"
-    try:
-        response = await (client or _get_async_client()).post(
-            _chat_url(base_url),
-            headers=_auth_headers(api_key),
-            json=payload,
-            timeout=timeout or settings.model.timeout,
-        )
-        status = response.status_code
-        response.raise_for_status()
-        data = response.json()
-        usage = data.get("usage") if isinstance(data, dict) else None
-        if isinstance(usage, dict):
-            _logger.debug(
-                "LLM usage: prompt=%s completion=%s",
-                usage.get("prompt_tokens"),
-                usage.get("completion_tokens"),
+    async with LLM_SLOTS:
+        started_at = time.perf_counter()
+        try:
+            response = await (client or _get_async_client()).post(
+                _chat_url(base_url),
+                headers=_auth_headers(api_key),
+                json=payload,
+                timeout=timeout or settings.model.timeout,
             )
-    finally:
-        _logger.debug(
-            "LLM chat: model=%s status=%s elapsed=%.3fs",
-            payload.get("model"),
-            status,
-            time.perf_counter() - started_at,
-        )
+            status = response.status_code
+            response.raise_for_status()
+            data = response.json()
+            usage = data.get("usage") if isinstance(data, dict) else None
+            if isinstance(usage, dict):
+                _logger.debug(
+                    "LLM usage: prompt=%s completion=%s",
+                    usage.get("prompt_tokens"),
+                    usage.get("completion_tokens"),
+                )
+        finally:
+            _logger.debug(
+                "LLM chat: model=%s status=%s elapsed=%.3fs",
+                payload.get("model"),
+                status,
+                time.perf_counter() - started_at,
+            )
     return extract_chat_content(data)
 
 

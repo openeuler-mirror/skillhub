@@ -1,20 +1,16 @@
 """LLM 复核指标汇总与结果文件测试。"""
 
-import os
-import time
-
 from src.core.config import AuditLLMReviewConfig
 from src.security.audit_review.metrics import (
     AuditRecord,
     RunStats,
-    prune_result_files,
     resolve_result_dir,
     save_run_result,
 )
 
 
 def make_config(tmp_path) -> AuditLLMReviewConfig:
-    return AuditLLMReviewConfig(api_key="test", result_dir=str(tmp_path))
+    return AuditLLMReviewConfig(api_key="test")
 
 
 def test_run_stats_document_aggregates(tmp_path):
@@ -74,47 +70,15 @@ def test_run_stats_document_aggregates(tmp_path):
     assert document["model"]["context_mode"] == "window"
 
 
-def test_prune_result_files_by_count(tmp_path):
-    now = time.time()
-    for index in range(3):
-        path = tmp_path / f"audit-review-2026010{index + 1}-000000.json"
-        path.write_text("{}", encoding="utf-8")
-        stamp = now - (3 - index) * 100
-        os.utime(path, (stamp, stamp))
-
-    removed = prune_result_files(tmp_path, keep_days=0, max_files=2)
-
-    assert removed == 1
-    assert len(list(tmp_path.glob("audit-review-*.json"))) == 2
-    assert not (tmp_path / "audit-review-20260101-000000.json").exists()
-
-
-def test_prune_result_files_by_age(tmp_path):
-    old = tmp_path / "audit-review-old.json"
-    old.write_text("{}", encoding="utf-8")
-    past = time.time() - 40 * 86400
-    os.utime(old, (past, past))
-    fresh = tmp_path / "audit-review-fresh.json"
-    fresh.write_text("{}", encoding="utf-8")
-
-    removed = prune_result_files(tmp_path, keep_days=30, max_files=200)
-
-    assert removed == 1
-    assert not old.exists()
-    assert fresh.exists()
-
-
 def test_resolve_result_dir_prefers_configured_path(tmp_path):
     assert resolve_result_dir(str(tmp_path)) == tmp_path
 
 
 def test_save_run_result_writes_json(tmp_path):
-    config = make_config(tmp_path)
-
-    path = save_run_result({"run_id": "run-1"}, config)
+    path = save_run_result({"run_id": "run-1"}, result_dir=str(tmp_path))
 
     assert path is not None
-    assert path.parent == tmp_path
+    assert path.parent.parent == tmp_path
     assert path.name.startswith("audit-review-")
     assert path.name.endswith(".json")
     assert path.read_text(encoding="utf-8").strip().startswith("{")

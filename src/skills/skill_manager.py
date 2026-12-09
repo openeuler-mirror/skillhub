@@ -9,13 +9,16 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from pydantic import BaseModel
 from sqlalchemy import update
 
-from src.skills.config import CATALOG_PLATFORMS, load_contributor_profiles
+from src.skills.config import (
+    CATALOG_PLATFORMS,
+    count_malformed_catalog_files,
+    load_contributor_profiles,
+)
 from src.ai.category_classifier import (
     CategoryClassificationError,
-    DeepSeekCategoryClassifier,
+    LLMCategoryClassifier,
 )
 from src.utils.git_operations import GitOperations
 from src.skills.openeuler_sig import build_openeuler_repo_sig_mapping
@@ -26,7 +29,9 @@ from src.skills.skill_parser import (
     normalize_git_clone_url,
 )
 from src.skills.skill_scanner import SkillScanner
+from src.skills.schemas import SkillRepositoryRequest
 from src.skills.skill_id import build_skill_id, extract_owner_repo
+from src.skills.license.runtime import build_checker
 from src.core.config import get_settings
 from src.models.orm import Skill, SkillVersion
 from src.models.repository import (
@@ -39,23 +44,16 @@ from src.security.detector import SecurityDetector
 
 if TYPE_CHECKING:
     from src.models.orm import SkillRepoModel
+    from src.skills.license.scanner import LicenseChecker
 
 _logger = logging.getLogger(__name__)
 settings = get_settings()
 
-
-class SkillRepositoryRequest(BaseModel):
-    branch: str | None = None
-    url: str | None = None
-    platform: str | None = None
-    sig_name: str | None = None
-    # URL 方式贡献的单 Skill 收窄扫描（skills[].skill_url）：非空时只收录
-    # 这些 SKILL.md 相对路径；None 表示整仓扫描
-    skill_paths: list[str] | None = None
-    # 原文件方式贡献（local_skills）：相对路径 → author / platform 两个平行映射，
-    # 用于同一仓库（openEuler-skills catalog）内多个作者各自的 Skill 归属覆盖。
-    skill_authors: dict[str, str] | None = None
-    skill_platforms: dict[str, str] | None = None
+# catalog 同步删除的安全护栏：防止 catalog 解析异常（空/损坏）导致误删数据库。
+# - 期望仓库为空（catalog 可能被清空/损坏）时跳过删除；
+# - 拟删除数量超过绝对阈值或占比阈值时拒绝删除并要求人工确认。
+MAX_CATALOG_REMOVAL_COUNT = 10
+MAX_CATALOG_REMOVAL_RATIO = 0.5
 
 
 class SkillDiscoverStatus:
@@ -84,15 +82,23 @@ class SkillManager:
         init=False,
         repr=False,
     )
+    # license 增量判定 checker：同一轮 discover 内复用（目录缓存/本地 clone 物化
+    # 缓存跨仓库共享）；由 _ensure_license_checker 惰性构建，close() 释放。
+    _license_checker: LicenseChecker | None = field(
+        default=None, init=False, repr=False
+    )
+    # 是否已经尝试过初始化（无论成功与否）：避免每个仓库都重复拉取准入
+    # 清单；初始化失败也置 True，本轮统一跳过增量判定，等下一轮扫描回填。
+    _license_checker_ready: bool = field(default=False, init=False, repr=False)
 
     def __post_init__(self) -> None:
         if self.workspace_base is None:
             self.workspace_base = Path(settings.storage.local_path).expanduser().resolve()
 
-        category_classifier: DeepSeekCategoryClassifier | None = None
+        category_classifier: LLMCategoryClassifier | None = None
         security_detector: SecurityDetector | None = None
         try:
-            category_classifier = DeepSeekCategoryClassifier(self.catalog_path)
+            category_classifier = LLMCategoryClassifier(self.catalog_path)
         except Exception as exc:
             _logger.warning('[Discover] Failed to initialize category classifier: %s', exc)
 
@@ -122,6 +128,56 @@ class SkillManager:
     async def rollback(self) -> None:
         """Restore the shared database session after a failed repository scan."""
         await self.skill_repository.session.rollback()
+
+    async def _ensure_license_checker(self) -> LicenseChecker | None:
+        """惰性构建本轮 discover 复用的 license checker。
+
+        设计取舍：
+
+        - **惰性**：不在 ``__post_init__`` 里构建，避免在事件循环中执行准入
+          清单的网络拉取；第一次真正扫描仓库时才在线程池里加载。
+        - **每轮复用**：checker 内部有目录级 LICENSE 缓存与本地 clone 物化
+          缓存，跨仓库/跨 skill 复用可以显著降低大仓库的重复 I/O。
+        - **失败降级**：清单不可用（网络抖动）时返回 None，扫描照常入库，
+          license 字段保持 NULL，等待下一轮扫描回填；不能让 license
+          增量判定失败阻断 discover 主流程。
+        """
+        if self._license_checker_ready:
+            return self._license_checker
+        # license_check.enabled=false 表示关闭 license 能力：discover 不做
+        # 增量判定，也不加载准入清单（避免产生网络请求）。
+        if not settings.license_check.enabled:
+            self._license_checker_ready = True
+            self._license_checker = None
+            return None
+        try:
+            self._license_checker = await asyncio.to_thread(
+                build_checker, None, required=False
+            )
+        except Exception:
+            # build_checker(required=False) 正常不会抛错；这里兜底防止实现
+            # 变化或未知异常把整个 discover 轮次打断。
+            _logger.warning(
+                '[Discover] license checker init failed; license pre-check skipped',
+                exc_info=True,
+            )
+            self._license_checker = None
+        self._license_checker_ready = True
+        return self._license_checker
+
+    async def close(self) -> None:
+        """释放本轮 discover 持有的 license 资源（临时物化目录等）。
+
+        由调度器/CLI 在一轮扫描结束时调用；失败只告警，不影响已完成的入库。
+        """
+        checker, self._license_checker = self._license_checker, None
+        self._license_checker_ready = False
+        self._scanner.license_checker = None
+        if checker is not None:
+            try:
+                await asyncio.to_thread(checker.close)
+            except Exception:
+                _logger.warning('[Discover] failed to close license checker', exc_info=True)
 
     async def create_skill_repository(
         self, normalized_request: SkillRepositoryRequest, repo_name: str,
@@ -153,7 +209,7 @@ class SkillManager:
         # DB 删除成功后再清本地 clone 目录，失败时保持本地与 DB 一致
         await self.skill_repo_repository.delete_skill_repository(stored.id)
         self._cleanup_local_clone(stored.local_path)
-        # 删除后自愈统计值（contributors.skill_count / skill_repos.skill_num），
+        # 删除后重算统计值（contributors.skill_count / skill_repos.skill_num），
         # 内部容错，失败仅告警不影响删除结果
         await self._reconcile_skill_statistics()
 
@@ -302,7 +358,10 @@ class SkillManager:
         skill_platforms: dict[str, str] | None = None,
     ) -> SkillRepoModel:
         author = author or self._resolve_skill_author(repo.platform, repo_name)
-        latest_skills, tagged_skills, repository_commit_id = await self._discover_skills(
+        # 本轮 discover 第一次扫描仓库前构建/复用 license checker；不可用时
+        # 返回 None，SkillScanner 自动跳过增量判定（字段留空，等待下一轮扫描回填）。
+        self._scanner.license_checker = await self._ensure_license_checker()
+        latest_skills, tagged_skills, repository_commit_id, all_tags = await self._discover_skills(
             repo,
             clone_dir=clone_dir,
             author=author,
@@ -332,6 +391,7 @@ class SkillManager:
             latest_skills,
             tagged_skills,
             commit=False,
+            all_tags=all_tags,
         )
         await self._store_to_security_audits(
             latest_skills,
@@ -384,13 +444,13 @@ class SkillManager:
         return repository
 
     async def _reconcile_skill_statistics(self) -> None:
-        """扫描落库后按 skills 表实际数据自愈统计值。
+        """扫描落库后按 skills 表实际数据重算统计值。
 
         修正三类漂移：skill 被删除后 contributors.skill_count /
         skill_repos.skill_num 的残留、多作者仓库只刷新单一 author 的
         contributors 行、以及手工直改 skills 表造成的偏差。统计口径
-        与扫描写入一致（contributors 走 risk_score 非空的可见口径，
-        skill_repos 走仓库下 skill 行数），因此不会与扫描互相翻转。
+        与扫描写入一致（contributors 走字段完备 is_complete 且未下架 is_soft_deleted=false
+        的可见口径，skill_repos 走仓库下 skill 行数），因此不会与扫描互相翻转。
         失败仅告警，不影响已提交的扫描结果。
         """
         try:
@@ -410,21 +470,42 @@ class SkillManager:
         except Exception as exc:
             _logger.warning('[Discover] Failed to reconcile skill statistics after scan: %s', exc)
 
-    async def delete_removed_catalog_repos(
-        self, requests: list[SkillRepositoryRequest]
+    async def hide_removed_catalog_repos(
+        self,
+        requests: list[SkillRepositoryRequest],
+        platforms: list[str] | None = None,
     ) -> int:
-        """同步删除 catalog 中已消失的仓库及其级联数据，返回删除的仓库数。
+        """同步隐藏 catalog 中已消失的仓库及其技能（软删除），返回隐藏的仓库数。
 
         按 (platform, author, repo_name) 求交集：数据库中在 catalog 期望集合
-        外的组合即已删除。author 口径与扫描写入 skill_repos.author 一致。
+        外的组合即已下架。author 口径与扫描写入 skill_repos.author 一致。
 
-        skill / skill_versions 走外键 CASCADE；security_audits / download_history
-        软关联由 ``delete_skill_repositories`` 清理；删除后重算 contributors
-        .skill_count 并清理名下已无 skill 的孤儿作者。
+        ``platforms``（worker 的 ``worker.discover.platforms``）把删除差集限定
+        在本次实际扫描的渠道内；``None`` / 空列表表示不限制（覆盖全部渠道），
+        避免「只扫 personal 测试时把 community/enterprise 仓库误判为已下架」。
+
+        软隐藏下 skill / skill_versions 行全部保留，仅把名下 skills 与
+        skill_repos 的 ``is_soft_deleted`` 置 true（由 ``soft_delete_skill_repositories``
+        实现）；隐藏后重算统计值（contributors.skill_count / skill_repos.skill_num），
+        孤儿作者不在此步物理清理。
         """
+        # 保守守卫：catalog 存在解析失败（损坏/空/非 dict）的 skill.yaml 时，
+        # 无法区分「真被删除」与「解析失败漏读」，跳过删除以免误删。
+        if self.catalog_path is not None:
+            skipped_files = count_malformed_catalog_files(self.catalog_path)
+            if skipped_files > 0:
+                _logger.warning(
+                    '[Discover] catalog removal sync skipped: %d malformed/unparsable '
+                    'skill.yaml file(s) in catalog; refusing to delete repos to avoid '
+                    'false removal',
+                    skipped_files,
+                )
+                return 0
+
+        active_platforms = set(platforms) if platforms else set(CATALOG_PLATFORMS)
         expected_keys: set[tuple[str, str | None, str]] = set()
         for request in requests:
-            if request.platform not in CATALOG_PLATFORMS:
+            if request.platform not in active_platforms:
                 continue
             normalized = self._normalize_repository_request(request)
             expected_keys.add(
@@ -435,52 +516,87 @@ class SkillManager:
                 )
             )
 
+        # 守卫 1：catalog 未解析出任何期望仓库时跳过删除。
+        # catalog 空/损坏（或 personal/ 目录整目录丢失）会把 requests 降级为空，
+        # 此时差集会把库中所有 catalog 仓库误判为「已消失」，必须拦下。
+        if not expected_keys:
+            _logger.warning(
+                '[Discover] catalog removal sync skipped: no catalog repos parsed '
+                '(requests=%d); catalog may be empty or corrupt, refusing to delete',
+                len(requests),
+            )
+            return 0
+
         repos = await self.skill_repo_repository.list_skill_repositories()
         removed = [
             repo for repo in repos
-            if repo.platform in CATALOG_PLATFORMS
+            if repo.platform in active_platforms
             and (repo.platform, repo.author, repo.repo_name) not in expected_keys
         ]
         if not removed:
             return 0
 
+        # 守卫 2：拟删除数量超过绝对阈值或占比阈值时拒绝删除并要求人工确认，
+        # 防止 catalog 大面积骤降（解析异常）导致一次性误删大量仓库。
+        catalog_total = sum(1 for r in repos if r.platform in active_platforms)
+        removal_count = len(removed)
+        if removal_count > MAX_CATALOG_REMOVAL_COUNT or (
+            catalog_total > 0 and removal_count / catalog_total > MAX_CATALOG_REMOVAL_RATIO
+        ):
+            _logger.error(
+                '[Discover] catalog removal sync aborted: %d repo(s) exceed safety '
+                'threshold (max_count=%d, max_ratio=%.0f%%, catalog_total=%d); '
+                'refusing to delete, manual review required',
+                removal_count,
+                MAX_CATALOG_REMOVAL_COUNT,
+                MAX_CATALOG_REMOVAL_RATIO * 100,
+                catalog_total,
+            )
+            return 0
+
         removed_ids = [repo.id for repo in removed]
         _logger.info(
-            '[Discover] syncing catalog removals: deleting %d repo(s) %s',
+            '[Discover] syncing catalog removals: hiding %d repo(s) %s',
             len(removed_ids),
             [repo.repo_name for repo in removed],
         )
-        await self.skill_repo_repository.delete_skill_repositories(removed_ids)
+        await self.skill_repo_repository.soft_delete_skill_repositories(removed_ids)
 
-        # 删除后自愈统计值并清理孤儿作者；内部容错，失败仅告警不影响删除结果
+        # 隐藏后重算统计值；软隐藏下 skill 行仍在，孤儿作者不在此步物理清理
         await self._reconcile_skill_statistics()
-        deleted_contributors = 0
-        if self.contributor_repository is not None:
-            deleted_contributors = (
-                await self.contributor_repository.delete_contributors_without_skills()
-            )
         _logger.info(
-            '[Discover] catalog removal sync done: repos_deleted=%d, '
-            'empty_contributors_deleted=%d',
+            '[Discover] catalog removal sync done: repos_hidden=%d',
             len(removed_ids),
-            deleted_contributors,
         )
         return len(removed_ids)
 
-    async def delete_removed_catalog_skills(
+    async def hide_removed_catalog_skills(
         self, requests: list[SkillRepositoryRequest]
     ) -> int:
-        """同步删除 catalog 中已撤销登记的单 Skill（URL / local_skills 条目移除）。
+        """同步隐藏（软删除） catalog 中已撤销登记的单 Skill（URL / local_skills 条目移除）。
 
         对每条「部分扫描」请求（``skill_paths`` 非空：``skills[].skill_url``
         单 Skill 与 ``local_skills`` 原文件方式），按同一口径推导该仓库期望
-        存在的 skill_id 集合，删除仓库下不属于集合的 skill（含 version 与
-        security_audits / download_history 软关联）。整仓移除由
-        ``delete_removed_catalog_repos`` 负责；整仓请求（skill_paths=None）
+        存在的 skill_id 集合，隐藏仓库下不属于集合的 skill（仅把 ``is_soft_deleted``
+        置 true，行与 version / security_audits / download_history 软关联均保留）。
+        整仓移除由 ``hide_removed_catalog_repos`` 负责；整仓请求（skill_paths=None）
         在这里跳过——它是全量扫描，store 的 diff 已覆盖。
-        返回删除的 skill 行数。
+        返回隐藏的 skill 行数。
         """
-        deleted = 0
+
+        # 保守守卫：catalog 存在解析失败的 skill.yaml 时跳过删除，避免因
+        # 部分贡献条目漏读而误删仍应保留的单 Skill。
+        if self.catalog_path is not None:
+            skipped_files = count_malformed_catalog_files(self.catalog_path)
+            if skipped_files > 0:
+                _logger.warning(
+                    '[Discover] catalog removal sync skipped: %d malformed/unparsable '
+                    'skill.yaml file(s) in catalog; refusing to delete revoked skills',
+                    skipped_files,
+                )
+                return 0
+
+        hidden = 0
         for request in requests:
             if not request.skill_paths:
                 continue
@@ -495,19 +611,19 @@ class SkillManager:
                 build_skill_id(source, owner_repo, path)
                 for path in normalized.skill_paths
             }
-            removed = await self.skill_repository.delete_skills_not_in_skill_ids(
+            removed = await self.skill_repository.soft_delete_skills_not_in_skill_ids(
                 repository.id, expected_skill_ids
             )
             if removed:
-                deleted += removed
+                hidden += removed
                 _logger.info(
-                    '[Discover] removed %d revoked skill(s) from %s',
+                    '[Discover] hidden %d revoked skill(s) from %s',
                     removed,
                     repo_name,
                 )
-        if deleted:
+        if hidden:
             await self._reconcile_skill_statistics()
-        return deleted
+        return hidden
 
     def _contributor_profile(self, platform: str | None, author: str) -> dict[str, Any]:
         """Lookup catalog profile fields (name/description/git_profile) for a contributor.
@@ -574,6 +690,7 @@ class SkillManager:
             commit=False,
         )
         repository_commit_id = as_optional_str(repository_git_metadata.get('commit_id'))
+        all_tags = repository_git_metadata.get('all_tags') or []
         latest_skills, tagged_skills = await self._scanner.start_scan(
             repo=repo,
             repo_root=clone_dir,
@@ -584,7 +701,7 @@ class SkillManager:
             skill_authors=skill_authors,
             skill_platforms=skill_platforms,
         )
-        return latest_skills, tagged_skills, repository_commit_id
+        return latest_skills, tagged_skills, repository_commit_id, all_tags
 
     async def _store_to_security_audits(
         self,
@@ -702,9 +819,9 @@ class SkillManager:
         必须迁移其 ``platform``/``source`` 字段，即使 git 提交未变化也是如此。
         否则技能列表会一直显示旧来源，直到仓库内容发生变化。
 
-        author 与 catalog 的差异不在此处原地迁移，统一交由同步删除阶段
-        （``delete_removed_catalog_repos``）处理：数据库有、catalog 无的
-        (platform, author, repo) 组合会被删除，之后重新扫描写入正确归属。
+        author 与 catalog 的差异不在此处原地迁移，统一交由同步隐藏阶段
+        （``hide_removed_catalog_repos``）处理：数据库有、catalog 无的
+        (platform, author, repo) 组合会被隐藏，之后重新扫描写入正确归属。
         """
         target_source: str | None = None
         try:
@@ -778,11 +895,18 @@ class SkillManager:
 
     @staticmethod
     def _count_unique_skills(skills: list[Skill]) -> int:
+        """统计可见（is_complete 且未下架 is_soft_deleted=false）的 unique skill 数。
+
+        与 ``SkillRepository.reconcile_skill_nums`` 的可见口径一致，避免扫描
+        写入值与统计重算互相翻转。
+        """
         return len(
             {
                 str(skill.skill_id).strip()
                 for skill in skills
                 if getattr(skill, 'skill_id', None)
+                and getattr(skill, 'is_complete', False)
+                and not getattr(skill, 'is_soft_deleted', False)
             }
         )
 

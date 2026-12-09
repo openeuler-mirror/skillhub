@@ -19,6 +19,7 @@ from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.core.config import get_settings
+from src.skills.skill_readiness import is_skill_complete
 
 settings = get_settings()
 
@@ -761,6 +762,9 @@ class SkillspectorCollector:
             select(SecurityAudit)
             .where(
                 SecurityAudit.details["skillspector_async"].as_boolean() == True,  # noqa: E712
+                # 触发失败（build_number 为 None）的记录是「可观测」审计行，
+                # 无 Jenkins 构建可收集，排除以免被反复捞取后永久 skip。
+                SecurityAudit.details["skillspector_build_number"].astext.is_not(None),
                 SecurityAudit.details["skillspector_collected"].is_(None),
             )
             .limit(100)
@@ -973,6 +977,7 @@ class SkillspectorCollector:
             skill = await session.get(Skill, resource_id)
             if skill is not None:
                 skill.risk_score = score
+                skill.is_complete = is_skill_complete(skill)
                 score_write_target = "skills.risk_score"
             else:
                 skill_version = await session.get(SkillVersion, resource_id)

@@ -1,9 +1,9 @@
-"""启动后台补分类：为 category 为空的 skills 行补跑 DeepSeek 分类。
+"""启动后台补分类：为 category 为空的 skills 行补跑 LLM 分类。
 
-自愈缺口：分类降级落空（LLM 超时/503）的行，若 skill 内容一直不变，
+补齐缺口：分类降级落空（LLM 超时/503）的行，若 skill 内容一直不变，
 reconcile 的 `_is_content_unchanged` 会跳过更新，空分类永远补不上；
 本任务独立于扫描，在 API 启动后后台补跑一次（与 ``embed_missing`` 的
-启动自愈模式一致），每轮只处理 category IS NULL 的行，跑完即止。
+启动补跑模式一致），每轮只处理 category IS NULL 的行，跑完即止。
 
 并发安全：
 - pg_advisory_lock 与 discover 的分类/落库互斥，锁被占用时跳过本轮；
@@ -25,10 +25,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import text
+from sqlalchemy import and_, or_, text, update
+from sqlalchemy.exc import SQLAlchemyError
 
-from src.ai.category_classifier import DeepSeekCategoryClassifier
+from src.ai.category_classifier import LLMCategoryClassifier
+from src.ai.llm import LLM_SLOTS
 from src.core.database import AsyncSessionLocal
+from src.models.orm import Skill
 
 logger = logging.getLogger(__name__)
 LOG_PREFIX = "[Remediation][Category]"
@@ -76,7 +79,7 @@ class _UnclassifiedRow:
 
 def _build_classifier():
     """初始化分类器；失败（如 catalog 同步失败）返回 None 由调用方跳过。"""
-    return DeepSeekCategoryClassifier()
+    return LLMCategoryClassifier()
 
 
 async def _fetch_chunk(after_id: uuid.UUID | None, limit: int) -> list[_UnclassifiedRow]:
@@ -116,18 +119,20 @@ async def _classify_rows(
     pairs: list[tuple[uuid.UUID, str]] = []
     for row in rows:
         try:
-            category = await asyncio.to_thread(
-                classifier.classify,
-                skill_file=Path(f"{row.name or row.id}/SKILL.md"),
-                metadata=row.extra_metadata,
-                content=row.content or "",
-                source_url=str(row.extra_metadata.get("source_url") or ""),
-            )
+            # 与 audit 复核共享全局 LLM 信号量，避免两处同时并发调用 LLM。
+            async with LLM_SLOTS:
+                category = await asyncio.to_thread(
+                    classifier.classify,
+                    skill_file=Path(f"{row.name or row.id}/SKILL.md"),
+                    metadata=row.extra_metadata,
+                    content=row.content or "",
+                    source_url=str(row.extra_metadata.get("source_url") or ""),
+                )
         except Exception:
             stats.failed += 1
             logger.exception("%s classify exception: skill_id=%s", LOG_PREFIX, row.id)
             continue
-        if category is None:
+        if not category:
             stats.unclassified += 1
             logger.info(
                 "%s unclassified: skill_id=%s (no valid frontmatter or LLM result)",
@@ -144,11 +149,21 @@ async def _write_categories(pairs: list[tuple[uuid.UUID, str]]) -> int:
     async with AsyncSessionLocal() as session:
         for row_id, category in sorted(pairs, key=lambda pair: pair[0]):
             result = await session.execute(
-                text(
-                    "UPDATE skills SET category = :category "
-                    "WHERE id = :id AND (category IS NULL OR category = '')"
-                ),
-                {"id": row_id, "category": category},
+                # 回填 category 后，字段完备需 risk_score 非空且 license 未判为
+                # 不合规（license_compliant==0 视为不完备；NULL 未检查不拦截）。
+                # 必填字段清单见 src/skills/skill_readiness.COMPLETE_REQUIRED_FIELDS。
+                update(Skill)
+                .where(
+                    Skill.id == row_id,
+                    or_(Skill.category.is_(None), Skill.category == ""),
+                )
+                .values(
+                    category=category,
+                    is_complete=and_(
+                        Skill.risk_score.is_not(None),
+                        Skill.license_compliant.is_distinct_from(0),
+                    ),
+                )
             )
             updated += result.rowcount or 0
         await session.commit()
@@ -165,6 +180,9 @@ async def backfill_missing_categories(chunk_size: int = CHUNK_SIZE) -> BackfillS
         )
         if not locked.scalar():
             raise LockBusyError("category backfill lock is held by another task")
+        # 会话级 advisory lock 非事务性，提交即结束事务；否则该连接会在整个
+        # 长耗时 backfill 期间保持 idle-in-transaction，被服务端超时杀死。
+        await lock_session.commit()
         try:
             classifier = await asyncio.to_thread(_build_classifier)
             if classifier is None:
@@ -196,6 +214,15 @@ async def backfill_missing_categories(chunk_size: int = CHUNK_SIZE) -> BackfillS
             )
             return stats
         finally:
-            await lock_session.execute(
-                text("SELECT pg_advisory_unlock(:key)"), {"key": _CATEGORY_LOCK_KEY}
-            )
+            # 断开会话会自动释放 advisory lock；若连接在长任务期间已被服务端
+            # 关闭，主动解锁会抛 InterfaceError，吞掉以免掩盖真实统计结果。
+            try:
+                await lock_session.execute(
+                    text("SELECT pg_advisory_unlock(:key)"), {"key": _CATEGORY_LOCK_KEY}
+                )
+                await lock_session.commit()
+            except SQLAlchemyError:
+                logger.warning(
+                    "%s advisory unlock skipped (connection already closed)",
+                    LOG_PREFIX,
+                )

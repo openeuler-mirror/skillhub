@@ -3,7 +3,7 @@
 import pytest
 
 from src.core.config import AuditLLMReviewConfig
-from src.jobs.audit_llm_review import AuditLLMReviewScheduler
+from src.jobs.audit_llm_review_scheduler import AuditLLMReviewScheduler
 from src.security.audit_review.apply import apply_review
 from src.security.audit_review.constants import PROMPT_VERSION
 from src.security.audit_review.context import CONTEXT_VERSION, ResolvedFile

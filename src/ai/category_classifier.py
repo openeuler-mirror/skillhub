@@ -42,7 +42,7 @@ class CategoryClassificationError(RuntimeError):
     pass
 
 
-class DeepSeekCategoryClassifier:
+class LLMCategoryClassifier:
     def __init__(self, repository_path: Path | None = None):
         self.repository_path = repository_path
         self.categories = self._load_categories()
@@ -76,30 +76,30 @@ class DeepSeekCategoryClassifier:
         declared_category = str(metadata.get("category") or "").strip() or None
         for attempt in range(1, CATEGORY_RETRY_ATTEMPTS + 1):
             try:
-                response_text = self._call_deepseek(prompt)
+                response_text = self._call_llm(prompt)
                 category = self._normalize_category(response_text)
                 if category is not None:
                     _logger.info(
-                        "DeepSeek category classification success for %s: %s",
-                        skill_file, category,
+                        "%s category classification success for %s: %s",
+                        self.model_name, skill_file, category,
                     )
                 else:
                     _logger.warning(
-                        "DeepSeek category classification returned unrecognized "
+                        "%s category classification returned unrecognized "
                         "value for %s: %r",
-                        skill_file, response_text,
+                        self.model_name, skill_file, response_text,
                     )
                 return category
             except Exception as exc:
                 if not self._is_transient_error(exc):
-                    message = f"DeepSeek category classification failed for {skill_file}: {exc}"
+                    message = f"{self.model_name} category classification failed for {skill_file}: {exc}"
                     _logger.warning(message)
                     raise CategoryClassificationError(message) from exc
                 if attempt < CATEGORY_RETRY_ATTEMPTS:
                     _logger.warning(
-                        "DeepSeek category classification transient failure for %s "
+                        "%s category classification transient failure for %s "
                         "(attempt %d/%d): %s",
-                        skill_file, attempt, CATEGORY_RETRY_ATTEMPTS, exc,
+                        self.model_name, skill_file, attempt, CATEGORY_RETRY_ATTEMPTS, exc,
                     )
                     time.sleep(CATEGORY_RETRY_BACKOFF_SECONDS)
                     continue
@@ -112,16 +112,16 @@ class DeepSeekCategoryClassifier:
                 fallback = self._normalize_category(declared_category)
                 if fallback is None and declared_category is not None:
                     _logger.warning(
-                        "DeepSeek category classification degraded: frontmatter "
+                        "%s category classification degraded: frontmatter "
                         "category %r of %s is not a valid category, leave empty "
                         "for reclassification: %s",
-                        declared_category, skill_file, exc,
+                        self.model_name, declared_category, skill_file, exc,
                     )
                 else:
                     _logger.warning(
-                        "DeepSeek category classification degraded to frontmatter "
+                        "%s category classification degraded to frontmatter "
                         "category for %s: %s",
-                        skill_file, exc,
+                        self.model_name, skill_file, exc,
                     )
                 return fallback
         return None
@@ -183,7 +183,7 @@ class DeepSeekCategoryClassifier:
             f"{excerpt}"
         )
 
-    def _call_deepseek(self, prompt: str) -> str:
+    def _call_llm(self, prompt: str) -> str:
         # 统一走 src.ai.llm：请求体、enable_thinking、鉴权、响应解析、耗时
         # 日志都收敛在一处，与搜索翻译共享同一口径（此前两处各写一遍，
         # 翻译漏掉关闭思考被 Qwen3 长思维链拖慢到 30-45s）。

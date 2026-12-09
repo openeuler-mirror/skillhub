@@ -22,7 +22,8 @@ from src.skills.popularity import (
     allocate_skill_downloads,
     estimate_repo_downloads,
 )
-from src.skills.skill_manager import SkillManager, SkillRepositoryRequest
+from src.skills.skill_manager import SkillManager
+from src.skills.schemas import SkillRepositoryRequest
 from src.core.config import get_settings
 from src.core.database import get_db_context
 from src.skills.discover_requests import (
@@ -457,31 +458,6 @@ async def _discover_repositories_from_requests(
         "repo_details": repo_details,
     }
     return (1 if counters["failed"] else 0), run_data
-# ============ discover 结果 JSON（CLI 与自动调度共用，口径完全一致） ============
-
-# counters 各项含义，随结果文件内嵌为 <key>_note，便于离线解读（与设计文档 §11 口径一致）
-# skill_stats / remediation_run 各项含义，同样以 <key>_note 内嵌输出（与设计文档 §11 口径一致）
-# remediation_run 三个补齐任务各自的 <key>_note 口径
-# security_audits 中「异步检测仍在进行」的判定条件（JSONB 字段，无外键，
-# resource_type='skill' + resource_id 关联 skills.id / skill_versions.id）
-# 安全检测失败 skill_id 列表的输出上限，避免结果文件过大
-async def _run_remediations_safe() -> dict[str, Any] | None:
-    """扫描结束后补跑衍生字段缺口（security/category/embedding），返回本轮结果。
-
-    统一入口见 ``src/jobs/remediation.py``：各任务自持 pg_advisory_lock
-    互斥（embedding 的锁另与全量重建脚本互斥），单任务失败/跳过只记录在
-    该任务的统计里。失败不重试，漏掉的行由下轮 discover 或 API 侧的
-    低频补齐循环自愈。
-    """
-    from src.jobs.remediation import run_remediations
-
-    try:
-        results = await run_remediations()
-        logger.info("[Discover] Remediation after discover: %s", results)
-        return results
-    except Exception:
-        logger.exception("[Discover] Remediation after discover failed")
-        return None
 
 
 async def _collect_skill_stats_safe() -> dict[str, Any] | None:
@@ -500,15 +476,13 @@ async def _run_discover(
     manager: "SkillManager",
     args: argparse.Namespace,
 ) -> int:
-    """执行一轮 discover：扫描 → 补跑衍生字段缺口 → 采集统计 → 落结果 JSON。
-
-    结果文件结构与自动调度完全一致（build_discover_result_document 共用）。
+    """执行一轮 discover：扫描 → 采集统计 → 落结果 JSON。
+    结果文档与自动调度共用 ``build_discover_result_document``，结构完全一致。
     """
     if args.url:
         exit_code, run_data = await _run_discover_single_skill_yaml(manager, args)
     else:
         exit_code, run_data = await _run_discover_from_config(manager, args)
-    remediation_run = await _run_remediations_safe()
     skill_stats = await _collect_skill_stats_safe()
     save_discover_result_file(
         build_discover_result_document(
@@ -518,7 +492,6 @@ async def _run_discover(
             config_keys=run_data["config_keys"],
             counters=run_data["counters"],
             repo_details=run_data["repo_details"],
-            remediation_run=remediation_run,
             skill_stats=skill_stats,
         )
     )
@@ -552,8 +525,8 @@ async def _run_discover_from_config(
         else sync_openEuler_skills_repo()
     )
     requests, config_keys = build_configured_discover_requests(
-        platform=args.platform,
         repository_path=repository_path,
+        platforms=[args.platform] if args.platform else None,
     )
     return await _discover_repositories_from_requests(
         manager,
@@ -772,14 +745,19 @@ async def _main() -> int:
             catalog_path=(Path(args.repository_path).expanduser() if getattr(args, "repository_path", None) else None),
         )
 
-        if args.action == "query":
-            return await _run_query(manager, args)
-        if args.action == "discover":
-            return await _run_discover(manager, args)
-        if args.action == "delete":
-            return await _run_delete(manager, args)
-        if args.action == "popularity":
-            return await _run_popularity(manager, args)
+        try:
+            if args.action == "query":
+                return await _run_query(manager, args)
+            if args.action == "discover":
+                return await _run_discover(manager, args)
+            if args.action == "delete":
+                return await _run_delete(manager, args)
+            if args.action == "popularity":
+                return await _run_popularity(manager, args)
+        finally:
+            # discover 可能构建了 license 增量判定 checker（本地 clone 物化缓存），
+            # 命令结束统一释放；其他 action 未构建时 close 为空操作。
+            await manager.close()
     raise ValueError(f"Unsupported action: {args.action}")
 
 

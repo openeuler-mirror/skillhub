@@ -15,12 +15,13 @@ from src.skills.config import (
     CATALOG_PLATFORMS,
     load_catalog_skill_url_entries,
     load_catalog_local_skill_entries,
+    load_local_skill_entries_from_entry,
     load_crawler_config,
     load_single_catalog_entry,
     sync_openEuler_skills_repo,
     OPENEULER_SKILLS_URL,
 )
-from src.skills.skill_manager import SkillRepositoryRequest
+from src.skills.schemas import SkillRepositoryRequest
 from src.skills.skill_parser import normalize_git_clone_url, parse_skill_md_url
 
 logger = logging.getLogger(__name__)
@@ -140,9 +141,9 @@ def build_requests_from_skill_yaml(skill_yaml: str) -> list[SkillRepositoryReque
     """从单个 skill.yaml 构建 discover 请求（``--url`` 单文件模式）。
 
     与全量构建同口径：``skill_repos`` 整仓条目 + ``skills[].skill_url`` 单
-    Skill 收窄请求（整仓登记覆盖同文件的 skills[] 条目）+ ``local_skills``
-    原文件方式；platform / owner 取自文件目录结构（不再由 URL 推断）。路径
-    先按本地文件解析，不存在时按 catalog 根（``-r`` / 自动同步）解析。
+    Skill 收窄请求 + ``local_skills`` 原文件贡献（整仓登记覆盖同文件的
+    skills[] 条目）；platform / owner 取自文件目录结构（不再由 URL 推断）。
+    路径先按本地文件解析，不存在时按 catalog 根（``-r`` / 自动同步）解析。
     """
     resolved = Path(skill_yaml).expanduser()
     if not resolved.is_file():
@@ -173,19 +174,11 @@ def build_requests_from_skill_yaml(skill_yaml: str) -> list[SkillRepositoryReque
     ]
     requests.extend(_build_requests_from_skill_urls(skill_entries, [platform], seen_urls))
 
-    # 原文件方式贡献（local_skills）：命中的文件声明了 local_skills 时，按
-    # 全量构建口径扫描 openEuler-skills 自身的 skills/<name>/SKILL.md。
-    # 路径取整个 catalog 根的并集而非当前文件：同一仓库记录承载多位作者的
-    # local skill，收窄会让落库的集合 diff 把其它作者已入库的 skill 误删。
-    if entry.get("local_skills") and OPENEULER_SKILLS_URL not in {
-        request.url for request in requests
-    }:
-        catalog_root = resolved.parent.parent.parent
-        local_request = _build_local_skills_request(
-            load_catalog_local_skill_entries(catalog_root)
-        )
-        if local_request is not None:
-            requests.append(local_request)
+    local_request = _build_local_skills_request(
+        load_local_skill_entries_from_entry(platform, owner, entry)
+    )
+    if local_request is not None:
+        requests.append(local_request)
     return requests
 
 
@@ -228,14 +221,16 @@ def _build_local_skills_request(
 
 
 def build_configured_discover_requests(
-    platform: str | None = None,
     repository_path: Path | None = None,
+    platforms: list[str] | None = None,
 ) -> tuple[list[SkillRepositoryRequest], list[str]]:
     """从 openEuler-skills catalog（或显式覆盖配置）构建 discover 请求列表。
 
     供 CLI discover 与后台定时调度共用：读取全部三个 key
     （community / personal / enterprise）并按 URL 去重。
-    指定 platform 时仅读取对应 key 且要求非空；否则每个 key 都允许为空。
+    ``platforms``（后台 worker 的 ``worker.discover.platforms``，CLI 单值
+    ``--platform`` 也包成列表传入）限制扫描的渠道子集，空/``None`` 表示
+    不限制、每个 key 都允许为空。
     """
     # The default source is the openEuler-skills catalog repository.
     if repository_path is not None:
@@ -246,10 +241,10 @@ def build_configured_discover_requests(
         repository_path = sync_openEuler_skills_repo()
     repos_dict = load_crawler_config(repository_path)
 
-    if platform is None:
-        platform_keys = list(PLATFORM_CHOICES)
+    if platforms:
+        platform_keys = [_normalize_platform(p) for p in platforms]
     else:
-        platform_keys = [_normalize_platform(platform)]
+        platform_keys = list(PLATFORM_CHOICES)
 
     requests: list[SkillRepositoryRequest] = []
     seen_urls: set[str] = set()

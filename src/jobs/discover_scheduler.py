@@ -1,13 +1,11 @@
-"""后台定时 discover 调度器。
+"""后台 discover 任务。
 
-服务启动时立即执行一轮 discover，并按 DiscoverSchedulerConfig
-（config.yaml 的 discover_scheduler 段）在每天固定时刻（start_time 按
-timezone 解释）再触发：
-读取 openEuler-skills catalog 中的仓库配置，逐仓库执行
-SkillManager.discover_configured_skill_repository。
+由 worker 定时任务链触发（启动立即一轮 + 每天
+``worker.start_time``）：读取 openEuler-skills catalog 中的仓库
+配置，逐仓库执行 SkillManager.discover_configured_skill_repository。
 
-调度基于纯 asyncio（跑完一轮 sleep 到下一个触发点），与 SkillspectorCollector
-的后台任务模式一致，不引入额外依赖。
+每轮结束置位 ``round_done``，驱动链上的下一个任务（remediation）。
+调度基于纯 asyncio，与 SkillspectorCollector 的后台任务模式一致。
 """
 
 from __future__ import annotations
@@ -19,8 +17,12 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from src.core.scheduling import next_daily, now_in, parse_hhmm, resolve_timezone
-from src.skills.skill_manager import SkillManager
+from src.core.config import DiscoverSchedulerConfig, WorkerConfig
+from src.core.database import AsyncSessionLocal
+from src.core.scheduling import now_in
+from src.jobs.chained_task_runner import ChainedTaskRunner
+from src.models.repository import ContributorRepository, SkillRepoRepository, SkillRepository
+from src.skills.config import load_contributor_profiles, sync_openEuler_skills_repo
 from src.skills.discover_requests import build_configured_discover_requests
 from src.skills.discover_result import (
     build_discover_result_document,
@@ -28,104 +30,49 @@ from src.skills.discover_result import (
     collect_skill_stats,
     save_discover_result_file,
 )
-from src.skills.config import load_contributor_profiles, sync_openEuler_skills_repo
-from src.core.config import DiscoverSchedulerConfig
-from src.core.database import AsyncSessionLocal
-from src.models.repository import ContributorRepository, SkillRepoRepository, SkillRepository
+from src.skills.skill_manager import SkillManager
 
 logger = logging.getLogger(__name__)
 LOG_PREFIX = "[Discover]"
 
-# security_audits 中「异步检测仍在进行」的判定条件等共享定义见
-# skillcrawler/main.py（collect_skill_stats）；结果 JSON 的 counters /
-# skill_stats / remediation_run 构建与 <key>_note 说明同样由该模块提供，
-# CLI 与自动调度共用同一实现，口径完全一致。
+# security_audits 中「异步检测仍在进行」的判定条件等共享定义见skillcrawler/main.py（collect_skill_stats）；
+# 结果 JSON 的 counters / skill_stats 构建与 <key>_note 说明同样由该模块提供，CLI 与自动调度共用
 
 
-class DiscoverScheduler:
-    """启动即跑一轮、之后定时触发 discover 流程的后台任务。
+class DiscoverScheduler(ChainedTaskRunner):
+    """等待任务链触发信号，每轮执行一次 discover 的后台任务。
 
-    循环结构天然防重入：每轮 run_discover_once 执行完毕后才计算下一个
-    触发点，克隆扫描耗时较长时下一轮自动顺延，不会叠加执行。
+    循环结构天然防重入：上游信号置位后执行一轮 ``run_discover_once``，
+    结束后再置位 ``round_done`` 唤醒下一个任务；信号由 worker 定时任务链
+    每天置位一次，克隆扫描耗时较长时下一轮自动顺延，不会叠加执行。
     """
 
-    def __init__(self, config: DiscoverSchedulerConfig):
+    def __init__(
+        self,
+        config: DiscoverSchedulerConfig,
+        upstream_round_done: asyncio.Event,
+        worker: WorkerConfig | None = None,
+    ):
+        super().__init__(
+            upstream_done=upstream_round_done,
+            worker=worker,
+            logger=logger,
+            log_prefix=LOG_PREFIX,
+        )
         self._config = config
-        self._running = False
-        self._task: asyncio.Task[None] | None = None
-        # 触发时刻时区：与容器 TZ 解耦，start_time 按它解释
-        self._tz = resolve_timezone(config.timezone)
-        # 首轮扫描结束信号：供依赖 discover 首轮完成的后台任务（如 LLM 审核）等待。
-        self.first_round_done = asyncio.Event()
+        # 结果目录与其它任务共用 worker.result_dir，各任务用不同文件名前缀
+        self._result_dir = worker.result_dir if worker is not None else ""
 
-    def _now(self) -> datetime:
-        """当前时刻（带配置时区），触发点计算统一走这里。"""
-        return now_in(self._tz)
-
-    def _check_start_args(self) -> tuple[int, int]:
-        """校验并解析 start_time，返回 (hour, minute)。"""
-        return parse_hhmm(self._config.start_time)
-
-    async def start(self) -> None:
-        if self._running:
-            return
-        self._check_start_args()
-        self._running = True
-        self._task = asyncio.create_task(self._loop())
+    def _on_started(self) -> None:
         logger.info(
-            "%s scheduler started (start_time=%s, timezone=%s)",
-            LOG_PREFIX,
-            self._config.start_time,
-            self._config.timezone,
+            "%s scheduler started (triggered by scheduled task chain)", LOG_PREFIX
         )
 
-    async def stop(self) -> None:
-        self._running = False
-        if self._task is not None:
-            self._task.cancel()
-            try:
-                await self._task
-            except asyncio.CancelledError:
-                pass
-            self._task = None
-        logger.info("%s scheduler stopped", LOG_PREFIX)
+    def _now(self) -> datetime:
+        return now_in(self._tz)
 
-    async def _loop(self) -> None:
-        start = self._check_start_args()
-
-        while self._running:
-            # 启动即跑一轮：重启后立即自愈，不必等下个调度点
-            #（当天触发点已过时原本要等最长 24h）；单轮异常只记录日志。
-            try:
-                await self.run_discover_once()
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                # 单轮整体异常不应终止调度循环，记录后等待下一个调度点
-                logger.exception("%s round failed", LOG_PREFIX)
-            finally:
-                # 首轮（无论成功/异常/被取消）一旦结束即释放等待者；
-                # Event.set 幂等，后续每轮重复设置无副作用。
-                self.first_round_done.set()
-            if not self._running:
-                return
-
-            # 触发时刻按 timezone 解释；每轮执行完毕后才计算下一个触发点，
-            # 克隆扫描耗时较长时下一轮自动顺延
-            now = self._now()
-            next_run = next_daily(now, start)
-            wait_seconds = (next_run - now).total_seconds()
-            logger.info(
-                "%s next round at %s %s (in %.0fs)",
-                LOG_PREFIX,
-                next_run.strftime("%Y-%m-%d %H:%M"),
-                self._tz.key,
-                wait_seconds,
-            )
-            try:
-                await asyncio.sleep(wait_seconds)
-            except asyncio.CancelledError:
-                return
+    async def _run_round(self, deadline: datetime | None) -> dict[str, int]:
+        return await self.run_discover_once()
 
     async def run_discover_once(self) -> dict[str, int]:
         """执行一轮 discover（全部配置仓库），返回分类统计。
@@ -133,6 +80,10 @@ class DiscoverScheduler:
         每轮记录开始/结束日志与总耗时；每个仓库记录处理耗时，
         结束时汇总平均耗时与最慢的仓库，便于排查慢仓库。
         每轮结果（含每仓明细）写入 result_dir 下的 JSON 文件。
+
+        扫描仓库期间复用同一个 ``SkillManager``（内含 license 增量判定 checker），
+        在 ``finally`` 中统一 ``close``，确保本轮物化的临时 license 目录不会
+        跨轮残留；单个仓库失败只计入 counters，不中断其余仓库。
         """
         # catalog 同步是 git 操作、请求构建是全量 YAML 解析，均放线程池执行，
         # 网络挂起或 catalog 较大时不阻塞事件循环（API / 健康检查保持可用）
@@ -140,9 +91,10 @@ class DiscoverScheduler:
         requests, config_keys = await asyncio.to_thread(
             build_configured_discover_requests,
             repository_path=repository_path,
+            platforms=self._config.platforms,
         )
         run_started = time.monotonic()
-        run_started_wall = datetime.now()
+        run_started_wall = self._now()
 
         counters = {
             "created": 0,
@@ -162,14 +114,16 @@ class DiscoverScheduler:
                 contributor_repository=ContributorRepository(session),
                 catalog_path=repository_path,
             )
-            # 先同步删除 catalog 中已消失的仓库，再开始扫描新增/更新。
-            # 失败仅记录日志，不阻断本轮扫描（清理属于自愈，非主流程）。
+            # 先同步隐藏 catalog 中已消失的仓库，再开始扫描新增/更新。
+            # 失败仅记录日志，不阻断本轮扫描（清理属于兜底修复，非主流程）。
             try:
-                removed_repos = await manager.delete_removed_catalog_repos(requests)
-                removed_skills = await manager.delete_removed_catalog_skills(requests)
+                removed_repos = await manager.hide_removed_catalog_repos(
+                    requests, platforms=self._config.platforms
+                )
+                removed_skills = await manager.hide_removed_catalog_skills(requests)
                 if removed_repos or removed_skills:
                     logger.info(
-                        "%s synced catalog removals before scan: %d repo(s), %d skill(s) deleted",
+                        "%s synced catalog removals before scan: %d repo(s), %d skill(s) hidden",
                         LOG_PREFIX,
                         removed_repos,
                         removed_skills,
@@ -187,75 +141,67 @@ class DiscoverScheduler:
                 ", ".join(config_keys),
                 repository_path,
             )
-            for index, request in enumerate(requests, start=1):
-                label = request.url or "<missing-url>"
-                logger.info("%s [%d/%d] scanning %s", LOG_PREFIX, index, total, label)
-                repo_started = time.monotonic()
-                try:
-                    result = await manager.discover_configured_skill_repository(request)
-                except Exception as exc:
+            try:
+                for index, request in enumerate(requests, start=1):
+                    label = request.url or "<missing-url>"
+                    logger.info("%s [%d/%d] scanning %s", LOG_PREFIX, index, total, label)
+                    repo_started = time.monotonic()
+                    try:
+                        result = await manager.discover_configured_skill_repository(request)
+                    except Exception as exc:
+                        elapsed = time.monotonic() - repo_started
+                        repo_durations.append((label, elapsed))
+                        counters["failed"] += 1
+                        repo_details.append(
+                            {
+                                "url": label,
+                                "outcome": "failed",
+                                "skill_num": 0,
+                                "duration_seconds": round(elapsed, 3),
+                                "error": str(exc),
+                            }
+                        )
+                        logger.exception(
+                            "%s failed for %s after %.1fs", LOG_PREFIX, label, elapsed
+                        )
+                        continue
+
                     elapsed = time.monotonic() - repo_started
                     repo_durations.append((label, elapsed))
-                    counters["failed"] += 1
+                    outcome = classify_discover_result(result)
+                    counters[outcome] += 1
                     repo_details.append(
                         {
                             "url": label,
-                            "outcome": "failed",
-                            "skill_num": 0,
+                            "outcome": outcome,
+                            "skill_num": getattr(result, "skill_num", 0),
                             "duration_seconds": round(elapsed, 3),
-                            "error": str(exc),
                         }
                     )
-                    logger.exception(
-                        "%s failed for %s after %.1fs", LOG_PREFIX, label, elapsed
+                    logger.info(
+                        "%s [%d/%d] %s: %s (%d skills, took %.1fs)",
+                        LOG_PREFIX,
+                        index,
+                        total,
+                        outcome,
+                        label,
+                        getattr(result, "skill_num", 0),
+                        elapsed,
                     )
-                    continue
 
-                elapsed = time.monotonic() - repo_started
-                repo_durations.append((label, elapsed))
-                outcome = classify_discover_result(result)
-                counters[outcome] += 1
-                repo_details.append(
-                    {
-                        "url": label,
-                        "outcome": outcome,
-                        "skill_num": getattr(result, "skill_num", 0),
-                        "duration_seconds": round(elapsed, 3),
-                    }
-                )
+                # 扫描结束后同步 catalog 各 platform 的贡献者信息（name/description/
+                # git_profile）：覆盖 commit 未变被跳过的仓库，以及已登记但尚未
+                # 扫描出 skill 的组织；skill_count 始终以扫描结果为准
+                profile_count = await self._sync_contributor_profiles(session, repository_path)
                 logger.info(
-                    "%s [%d/%d] %s: %s (%d skills, took %.1fs)",
-                    LOG_PREFIX,
-                    index,
-                    total,
-                    outcome,
-                    label,
-                    getattr(result, "skill_num", 0),
-                    elapsed,
+                    "%s contributor profiles synced from catalog: %d entries",
+                    LOG_PREFIX, profile_count,
                 )
-
-            # 扫描结束后同步 catalog 各 platform 的贡献者信息（name/description/
-            # git_profile）：覆盖 commit 未变被跳过的仓库，以及已登记但尚未
-            # 扫描出 skill 的组织；skill_count 始终以扫描结果为准
-            profile_count = await self._sync_contributor_profiles(session, repository_path)
-            logger.info(
-                "%s contributor profiles synced from catalog: %d entries",
-                LOG_PREFIX, profile_count,
-            )
-
-        # 补跑衍生字段缺口（security 风险分 / category 分类 / embedding 向量）：
-        # 本轮新入库或中断留下的缺口行在此补齐，使其立即可用；
-        # 各任务自持pg_advisory_lock 互斥（embedding 的锁另与全量重建脚本互斥），单任务
-        # 失败/跳过只记录在该任务的统计里。
-        # 失败不重试，漏掉的行由下轮 discover 或 API 启动时的补齐自愈。
-        remediation_run: dict[str, Any] | None = None
-        try:
-            from src.jobs.remediation import run_remediations
-
-            remediation_run = await run_remediations()
-            logger.info("%s remediation after discover: %s", LOG_PREFIX, remediation_run)
-        except Exception:
-            logger.exception("%s remediation after discover failed", LOG_PREFIX)
+            finally:
+                # license 增量判定 checker 只在“扫描仓库”期间需要；一轮结束即释放
+                # 本地 clone 物化出的临时目录，避免跨轮持有过期缓存/残留磁盘。
+                # close 内部已容错，不影响已提交的扫描结果。
+                await manager.close()
 
         # skill 级统计：分类分布 / 安全检测结果 / 索引创建状态
         skill_stats: dict[str, Any] | None = None
@@ -291,10 +237,9 @@ class DiscoverScheduler:
                 config_keys=config_keys,
                 counters=counters,
                 repo_details=repo_details,
-                remediation_run=remediation_run,
                 skill_stats=skill_stats,
             ),
-            result_dir=self._config.result_dir,
+            result_dir=self._result_dir,
         )
         return counters
 
@@ -348,15 +293,24 @@ class DiscoverScheduler:
         return synced
 
 
-async def start_discover_scheduler() -> DiscoverScheduler | None:
-    """按配置创建并启动 discover 调度器；未启用时返回 None。"""
+async def start_discover_scheduler(
+    upstream_round_done: asyncio.Event | None = None,
+) -> DiscoverScheduler | None:
+    """按配置创建并启动 discover 调度器；未启用或无上游触发源时返回 None。"""
     from src.core.config import get_settings
 
     settings = get_settings()
-    if not settings.discover_scheduler.enabled:
-        logger.info("[Discover] DiscoverScheduler disabled (discover_scheduler.enabled=false)")
+    if not settings.worker.discover.enabled:
+        logger.info("[Discover] DiscoverScheduler disabled (worker.discover.enabled=false)")
+        return None
+    if upstream_round_done is None:
+        logger.info("[Discover] DiscoverScheduler disabled (no upstream trigger)")
         return None
 
-    scheduler = DiscoverScheduler(settings.discover_scheduler)
+    scheduler = DiscoverScheduler(
+        settings.worker.discover,
+        upstream_round_done,
+        worker=settings.worker,
+    )
     await scheduler.start()
     return scheduler

@@ -1,7 +1,8 @@
 """DiscoverScheduler 单元测试：时间计算、配置接入与调度循环。"""
 
+import asyncio
 import logging
-from datetime import datetime, timedelta
+from datetime import datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
@@ -9,7 +10,27 @@ import pytest
 
 from src.jobs.discover_scheduler import DiscoverScheduler
 from src.core.config import DiscoverSchedulerConfig
-from src.core.scheduling import next_daily
+from src.core.scheduling import next_daily, window_deadline
+
+
+class TestWindowDeadline:
+    def test_same_day_window(self):
+        now = datetime(2026, 8, 28, 1, 30)
+        assert window_deadline(now, (0, 0), (8, 0)) == datetime(2026, 8, 28, 8, 0)
+
+    def test_past_end_returns_past_deadline(self):
+        now = datetime(2026, 8, 28, 9, 0)
+        assert window_deadline(now, (0, 0), (8, 0)) == datetime(2026, 8, 28, 8, 0)
+
+    def test_cross_midnight_uses_next_day_end(self):
+        # 22:00 启动，截止 08:00 取次日
+        now = datetime(2026, 8, 28, 22, 30)
+        assert window_deadline(now, (22, 0), (8, 0)) == datetime(2026, 8, 29, 8, 0)
+
+    def test_cross_midnight_early_morning_uses_today_end(self):
+        # 凌晨复用前一晚窗口，截止为当天 08:00
+        now = datetime(2026, 8, 29, 1, 0)
+        assert window_deadline(now, (22, 0), (8, 0)) == datetime(2026, 8, 29, 8, 0)
 
 
 class TestNextDaily:
@@ -30,13 +51,13 @@ class TestNextDaily:
 
 
 class TestConfigIntegration:
-    def test_settings_has_discover_scheduler_defaults(self):
+    def test_settings_has_worker_discover_defaults(self):
         from src.core.config import Settings
 
         settings = Settings()
-        assert settings.discover_scheduler.enabled is False
-        assert settings.discover_scheduler.start_time == "03:00"
-        assert settings.discover_scheduler.timezone == "Asia/Shanghai"
+        assert settings.worker.discover.enabled is True
+        assert settings.worker.start_time == "00:00"
+        assert settings.worker.timezone == "Asia/Shanghai"
 
     def test_config_yaml_section_parsed(self):
         # 验证 from_yaml 的解析路径；不绑定 config.yaml 的具体取值
@@ -46,37 +67,24 @@ class TestConfigIntegration:
         from src.core.config import Settings
 
         settings = Settings.from_yaml("config.yaml")
-        assert isinstance(settings.discover_scheduler.enabled, bool)
-        assert re.fullmatch(r"\d{2}:\d{2}", settings.discover_scheduler.start_time)
-        assert settings.discover_scheduler.timezone
-
-    def test_invalid_start_time_rejected_on_start(self):
-        config = DiscoverSchedulerConfig(enabled=True, start_time="25:00")
-        scheduler = DiscoverScheduler(config)
-        with pytest.raises(ValueError, match="HH:MM"):
-            import asyncio
-
-            asyncio.run(scheduler.start())
+        assert isinstance(settings.worker.discover.enabled, bool)
+        assert re.fullmatch(r"\d{2}:\d{2}", settings.worker.start_time)
+        assert settings.worker.timezone
 
 
 def _fake_result(**flags):
     return SimpleNamespace(skill_num=2, url="https://atomgit.com/a/b", **flags)
 
 
-@pytest.fixture(autouse=True)
-def _isolate_remediation():
-    """统一屏蔽补跑任务：避免测试触达 Jenkins / DB / embedding 服务。
-
-    需要验证补跑口径的用例自行 patch 同一目标即可覆盖此默认值。
-    """
-    with patch(
-        "src.jobs.remediation.run_remediations",
-        AsyncMock(return_value={}),
-    ):
-        yield
-
-
 class TestRunDiscoverOnce:
+    @pytest.fixture(autouse=True)
+    def mock_catalog_sync(self, monkeypatch, tmp_path):
+        """单轮 discover 测试使用临时 catalog，不执行真实 Git 同步。"""
+        monkeypatch.setattr(
+            "src.jobs.discover_scheduler.sync_openEuler_skills_repo",
+            lambda: tmp_path,
+        )
+
     @pytest.fixture
     def requests(self):
         return (
@@ -90,7 +98,14 @@ class TestRunDiscoverOnce:
 
     async def test_classifies_each_repo_and_logs_summary(self, requests, caplog, tmp_path):
         scheduler = DiscoverScheduler(
-            DiscoverSchedulerConfig(enabled=True, result_dir=str(tmp_path))
+            DiscoverSchedulerConfig(enabled=True),
+            asyncio.Event(),
+            worker=SimpleNamespace(
+                start_time="00:00",
+                result_dir=str(tmp_path),
+                end_time="08:00",
+                timezone="Asia/Shanghai",
+            ),
         )
         caplog.set_level(logging.INFO, logger="src.jobs.discover_scheduler")
 
@@ -112,7 +127,8 @@ class TestRunDiscoverOnce:
             session_ctx = AsyncMock()
             session_factory.return_value = session_ctx
             manager = SimpleNamespace(
-                discover_configured_skill_repository=AsyncMock(side_effect=results)
+                discover_configured_skill_repository=AsyncMock(side_effect=results),
+                close=AsyncMock(),
             )
             with patch(
                 "src.jobs.discover_scheduler.SkillManager", return_value=manager
@@ -141,25 +157,20 @@ class TestRunDiscoverOnce:
         import json as json_lib
 
         scheduler = DiscoverScheduler(
-            DiscoverSchedulerConfig(enabled=True, result_dir=str(tmp_path))
+            DiscoverSchedulerConfig(enabled=True),
+            asyncio.Event(),
+            worker=SimpleNamespace(
+                start_time="00:00",
+                result_dir=str(tmp_path),
+                end_time="08:00",
+                timezone="Asia/Shanghai",
+            ),
         )
         results = [
             _fake_result(_created_new=True),
             _fake_result(_unchanged=True),
             _fake_result(_removed_existing=True),
         ]
-        remediation_run = {
-            "security": {"total": 2, "triggered": 2, "failed": 0, "skipped": None},
-            "category": {"total": 0, "filled": 0, "unclassified": 0, "failed": 0, "skipped": None},
-            "embedding": {
-                "total": 1,
-                "indexed": 1,
-                "failed_batches": 0,
-                "failed_rows": 0,
-                "skipped_empty": 0,
-                "stale_skipped": 0,
-            },
-        }
 
         with (
             patch(
@@ -169,21 +180,18 @@ class TestRunDiscoverOnce:
             patch(
                 "src.jobs.discover_scheduler.AsyncSessionLocal"
             ) as session_factory,
-            patch(
-                "src.jobs.remediation.run_remediations",
-                AsyncMock(return_value=remediation_run),
-            ),
         ):
             session_factory.return_value = AsyncMock()
             manager = SimpleNamespace(
-                discover_configured_skill_repository=AsyncMock(side_effect=results)
+                discover_configured_skill_repository=AsyncMock(side_effect=results),
+                close=AsyncMock(),
             )
             with patch(
                 "src.jobs.discover_scheduler.SkillManager", return_value=manager
             ):
                 await scheduler.run_discover_once()
 
-        files = list(tmp_path.glob("discover-*.json"))
+        files = list(tmp_path.rglob("discover-*.json"))
         assert len(files) == 1
         document = json_lib.loads(files[0].read_text(encoding="utf-8"))
 
@@ -205,22 +213,6 @@ class TestRunDiscoverOnce:
         assert document["config_keys"] == ["community"]
         # 各区块每项为 <key> + <key>_note（统计查询失败时 skill_stats 为 null）
         assert document["skill_stats"] is None
-        # remediation_run 三个任务各自带 <key>_note
-        run_doc = document["remediation_run"]
-        assert run_doc["security"]["triggered"] == 2
-        assert run_doc["security"]["triggered_note"] == "本轮成功重新触发 Jenkins 检测的行数"
-        assert run_doc["category"]["filled"] == 0
-        assert run_doc["category"]["filled_note"] == "本轮成功写入分类的行数"
-        embed_run = run_doc["embedding"]
-        assert embed_run["indexed"] == 1
-        assert embed_run["indexed_note"] == "本轮成功写入 embedding 的行数"
-        assert embed_run["total_note"] == "本轮扫描到的待编码行数"
-        for task_stats in run_doc.values():
-            assert all(
-                task_stats[f"{key}_note"]
-                for key in task_stats
-                if not key.endswith("_note")
-            )
         assert "started_at" in document
         assert "finished_at" in document
         assert "total_seconds" in document
@@ -240,7 +232,14 @@ class TestRunDiscoverOnce:
         import json as json_lib
 
         scheduler = DiscoverScheduler(
-            DiscoverSchedulerConfig(enabled=True, result_dir=str(tmp_path))
+            DiscoverSchedulerConfig(enabled=True),
+            asyncio.Event(),
+            worker=SimpleNamespace(
+                start_time="00:00",
+                result_dir=str(tmp_path),
+                end_time="08:00",
+                timezone="Asia/Shanghai",
+            ),
         )
         with (
             patch(
@@ -255,7 +254,8 @@ class TestRunDiscoverOnce:
             manager = SimpleNamespace(
                 discover_configured_skill_repository=AsyncMock(
                     side_effect=[RuntimeError("clone timeout"), None, None]
-                )
+                ),
+                close=AsyncMock(),
             )
             with patch(
                 "src.jobs.discover_scheduler.SkillManager", return_value=manager
@@ -263,7 +263,7 @@ class TestRunDiscoverOnce:
                 await scheduler.run_discover_once()
 
         document = json_lib.loads(
-            next(tmp_path.glob("discover-*.json")).read_text(encoding="utf-8")
+            next(tmp_path.rglob("discover-*.json")).read_text(encoding="utf-8")
         )
         failed = next(repo for repo in document["repos"] if repo["outcome"] == "failed")
         assert failed["error"] == "clone timeout"
@@ -271,7 +271,14 @@ class TestRunDiscoverOnce:
     async def test_result_save_failure_does_not_break_run(self, requests, caplog):
         """结果文件写失败（目录不可写）不影响本轮执行与返回值。"""
         scheduler = DiscoverScheduler(
-            DiscoverSchedulerConfig(enabled=True, result_dir="/proc/forbidden-dir")
+            DiscoverSchedulerConfig(enabled=True),
+            asyncio.Event(),
+            worker=SimpleNamespace(
+                start_time="00:00",
+                result_dir="/proc/forbidden-dir",
+                end_time="08:00",
+                timezone="Asia/Shanghai",
+            ),
         )
         caplog.set_level(logging.WARNING, logger="src.jobs.discover_scheduler")
 
@@ -292,7 +299,8 @@ class TestRunDiscoverOnce:
                         _fake_result(_unchanged=True),
                         _fake_result(_removed_existing=True),
                     ]
-                )
+                ),
+                close=AsyncMock(),
             )
             with patch(
                 "src.jobs.discover_scheduler.SkillManager", return_value=manager
@@ -304,7 +312,14 @@ class TestRunDiscoverOnce:
 
     async def test_single_repo_failure_does_not_abort_run(self, requests, caplog, tmp_path):
         scheduler = DiscoverScheduler(
-            DiscoverSchedulerConfig(enabled=True, result_dir=str(tmp_path))
+            DiscoverSchedulerConfig(enabled=True),
+            asyncio.Event(),
+            worker=SimpleNamespace(
+                start_time="00:00",
+                result_dir=str(tmp_path),
+                end_time="08:00",
+                timezone="Asia/Shanghai",
+            ),
         )
         caplog.set_level(logging.INFO, logger="src.jobs.discover_scheduler")
 
@@ -321,7 +336,8 @@ class TestRunDiscoverOnce:
             manager = SimpleNamespace(
                 discover_configured_skill_repository=AsyncMock(
                     side_effect=[_fake_result(_created_new=True), RuntimeError("boom"), None]
-                )
+                ),
+                close=AsyncMock(),
             )
             with patch(
                 "src.jobs.discover_scheduler.SkillManager", return_value=manager
@@ -338,37 +354,56 @@ class TestRunDiscoverOnce:
 
 
 class TestSchedulerLoop:
-    async def test_loop_runs_immediately_then_at_scheduled_time(self):
-        """启动即跑一轮，之后睡眠到调度点再跑；run 完才计算下一个触发点。"""
-        config = DiscoverSchedulerConfig(enabled=True, start_time="03:00")
-        scheduler = DiscoverScheduler(config)
+    async def test_loop_runs_once_per_upstream_tick(self):
+        """任务链每置位一次上游信号，discover 执行一轮并置位 round_done。"""
+        upstream = asyncio.Event()
+        scheduler = DiscoverScheduler(DiscoverSchedulerConfig(enabled=True), upstream)
 
         calls = []
 
-        async def fake_sleep(seconds: float):
-            # 记录计算出的等待间隔后立即“到点”
-            calls.append(seconds)
-
         async def fake_run(sched):
             calls.append("run")
-            if calls.count("run") == 2:  # 第二轮执行后停止循环
+            if len(calls) == 2:
                 sched._running = False
 
-        fixed_now = datetime(2026, 8, 28, 1, 0)
-        with (
-            patch("src.jobs.discover_scheduler.asyncio.sleep", fake_sleep),
-            patch.object(DiscoverScheduler, "_now", new=lambda self: fixed_now),
-            patch.object(DiscoverScheduler, "run_discover_once", fake_run),
-        ):
-            scheduler._running = True  # 直接驱动 _loop（不经 start() 创建 task）
+        with patch.object(DiscoverScheduler, "run_discover_once", fake_run):
+            # 定时任务链触发器启动时立即置位一次
+            upstream.set()
+            scheduler._running = True
+            task = asyncio.create_task(scheduler._loop())
+            while not calls:
+                await asyncio.sleep(0)
+            # 触发信号在第一轮开始前已被消费
+            assert upstream.is_set() is False
+            upstream.set()
+            while len(calls) < 2:
+                await asyncio.sleep(0)
+            await task
+
+        assert calls == ["run", "run"]
+        assert scheduler.round_done.is_set()
+
+    async def test_loop_sets_round_done_when_scan_fails(self, caplog):
+        """单轮扫描异常也必须置位每轮完成信号并记录错误。"""
+        caplog.set_level(logging.ERROR, logger="src.jobs.discover_scheduler")
+        upstream = asyncio.Event()
+        upstream.set()
+        scheduler = DiscoverScheduler(DiscoverSchedulerConfig(enabled=True), upstream)
+
+        async def fake_run(sched):
+            sched._running = False
+            raise RuntimeError("scan failed")
+
+        with patch.object(DiscoverScheduler, "run_discover_once", fake_run):
+            scheduler._running = True
             await scheduler._loop()
 
-        # 启动先跑一轮；1:00 -> 3:00 间隔 2 小时；到点再跑第二轮
-        assert calls == ["run", timedelta(hours=2).total_seconds(), "run"]
+        assert scheduler.round_done.is_set()
+        assert "round failed" in caplog.text
 
     async def test_start_stop_lifecycle(self):
         config = DiscoverSchedulerConfig(enabled=True)
-        scheduler = DiscoverScheduler(config)
+        scheduler = DiscoverScheduler(config, asyncio.Event())
         with patch.object(DiscoverScheduler, "run_discover_once", AsyncMock()):
             await scheduler.start()
             assert scheduler._running is True
@@ -376,10 +411,12 @@ class TestSchedulerLoop:
             await scheduler.stop()
         assert scheduler._running is False
         assert scheduler._task is None
+        # 停止时也置位 round_done，避免下游任务被挂起
+        assert scheduler.round_done.is_set()
 
     async def test_start_is_idempotent(self):
         config = DiscoverSchedulerConfig(enabled=True)
-        scheduler = DiscoverScheduler(config)
+        scheduler = DiscoverScheduler(config, asyncio.Event())
         with patch.object(DiscoverScheduler, "run_discover_once", AsyncMock()):
             await scheduler.start()
             task = scheduler._task
@@ -393,21 +430,82 @@ class TestStartDiscoverScheduler:
         from src.jobs.discover_scheduler import start_discover_scheduler
 
         settings = SimpleNamespace(
-            discover_scheduler=DiscoverSchedulerConfig(enabled=False)
+            worker=SimpleNamespace(discover=DiscoverSchedulerConfig(enabled=False))
         )
         with patch("src.core.config.get_settings", return_value=settings):
-            result = await start_discover_scheduler()
+            result = await start_discover_scheduler(asyncio.Event())
+        assert result is None
+
+    async def test_returns_none_without_upstream(self):
+        from src.jobs.discover_scheduler import start_discover_scheduler
+
+        settings = SimpleNamespace(
+            worker=SimpleNamespace(
+                discover=DiscoverSchedulerConfig(enabled=True),
+                start_time="00:00",
+                end_time="08:00",
+                timezone="Asia/Shanghai",
+                result_dir="",
+                result_keep_days=30,
+            )
+        )
+        with patch("src.core.config.get_settings", return_value=settings):
+            result = await start_discover_scheduler(None)
         assert result is None
 
     async def test_starts_and_returns_scheduler_when_enabled(self):
         from src.jobs.discover_scheduler import start_discover_scheduler
 
         settings = SimpleNamespace(
-            discover_scheduler=DiscoverSchedulerConfig(enabled=True)
+            worker=SimpleNamespace(
+                discover=DiscoverSchedulerConfig(enabled=True),
+                start_time="00:00",
+                end_time="08:00",
+                timezone="Asia/Shanghai",
+                result_dir="",
+                result_keep_days=30,
+            )
         )
         with patch("src.core.config.get_settings", return_value=settings):
-            scheduler = await start_discover_scheduler()
+            scheduler = await start_discover_scheduler(asyncio.Event())
         assert scheduler is not None
+        await scheduler.stop()
+
+
+class TestWorkerDeadline:
+    async def test_skips_round_when_past_end_time(self, monkeypatch):
+        """启动补跑轮不受 end_time 截止；定时轮到点后不再开始新一轮。"""
+        upstream = asyncio.Event()
+        scheduler = DiscoverScheduler(
+            DiscoverSchedulerConfig(),
+            upstream,
+            worker=SimpleNamespace(
+                start_time="00:00",
+                end_time="08:00",
+                timezone="Asia/Shanghai",
+                result_dir="",
+            ),
+        )
+        run = AsyncMock()
+        monkeypatch.setattr(scheduler, "run_discover_once", run)
+        monkeypatch.setattr(
+            "src.jobs.discover_scheduler.now_in",
+            lambda tz: datetime(2026, 1, 1, 9, 0),
+        )
+        upstream.set()
+        await scheduler.start()
+        for _ in range(5):
+            await asyncio.sleep(0)
+        # 启动补跑轮不受截止，应真正执行。
+        assert run.await_count == 1
+        assert scheduler.round_done.is_set() is True
+
+        # 定时轮已过 end_time，应跳过。
+        scheduler.round_done.clear()
+        upstream.set()
+        for _ in range(5):
+            await asyncio.sleep(0)
+        assert run.await_count == 1
         await scheduler.stop()
 
 
@@ -453,4 +551,4 @@ class TestSkillStatsWithNotes:
         assert merged["total_skills"] == 9008
         assert merged["security_audit"]["audited"] == 8996
         assert merged["index_creation"]["not_required"] == 8
-        assert merged["index_creation"]["not_required_note"].startswith("未审计且未建索引")
+        assert merged["index_creation"]["not_required_note"].startswith("字段未完备或已下架且未建索引")

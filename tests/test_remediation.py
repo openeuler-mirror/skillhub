@@ -1,15 +1,14 @@
-"""统一补齐编排（src/jobs/remediation.py）与安全补跑
-（src/ai/security_backfill.py）的测试。"""
+"""统一补齐编排（src/jobs/remediation/__init__.py）与安全补跑
+（src/jobs/remediation/security.py）的测试。"""
 
-import json
+import re
 import uuid
-from datetime import datetime
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from src.ai import security_backfill
-from src.ai.security_backfill import (
+from src.jobs.remediation import security as security_backfill
+from src.jobs.remediation.security import (
     LockBusyError,
     SecurityBackfillStats,
     _UnscoredRow,
@@ -55,7 +54,7 @@ def row(table: str = "skills") -> _UnscoredRow:
 
 class TestRunRemediations:
     async def test_runs_all_tasks_in_order(self):
-        """security → category → embedding 固定顺序执行并收集各任务统计。"""
+        """orphan_cleanup → security → category → embedding 固定顺序执行。"""
         order: list[str] = []
 
         def make_runner(name, stats):
@@ -66,18 +65,21 @@ class TestRunRemediations:
             return runner
 
         with (
+            patch.object(remediation, "_run_orphan_cleanup", make_runner("orphan_cleanup", {"orphan_skills_deleted": 0, "dangling_audits_deleted": 0})),
             patch.object(remediation, "_run_security", make_runner("security", {"a": 1})),
             patch.object(remediation, "_run_category", make_runner("category", {"b": 2})),
             patch.object(remediation, "_run_embedding", make_runner("embedding", {"c": 3})),
         ):
             results = await run_remediations()
 
-        assert order == ["security", "category", "embedding"]
-        assert results == {
-            "security": {"a": 1},
-            "category": {"b": 2},
-            "embedding": {"c": 3},
-        }
+        assert order == ["orphan_cleanup", "security", "category", "embedding"]
+        assert results["orphan_cleanup"]["orphan_skills_deleted"] == 0
+        assert results["orphan_cleanup"]["dangling_audits_deleted"] == 0
+        assert results["security"]["a"] == 1
+        assert results["category"]["b"] == 2
+        assert results["embedding"]["c"] == 3
+        for name in order:
+            assert re.fullmatch(r"\d{2}:\d{2}:\d{2}", results[name]["duration"]), name
 
     async def test_task_failure_is_isolated(self):
         """单任务异常记入该任务统计，不影响后续任务执行。"""
@@ -89,39 +91,139 @@ class TestRunRemediations:
             return {"filled": 1}
 
         with (
+            patch.object(remediation, "_run_orphan_cleanup", ok),
             patch.object(remediation, "_run_security", broken),
             patch.object(remediation, "_run_category", ok),
             patch.object(remediation, "_run_embedding", ok),
         ):
             results = await run_remediations()
 
-        assert results["security"] == {"error": "remediation task failed"}
-        assert results["category"] == {"filled": 1}
-        assert results["embedding"] == {"filled": 1}
+        assert results["security"]["error"] == "remediation task failed"
+        assert results["orphan_cleanup"]["filled"] == 1
+        assert results["category"]["filled"] == 1
+        assert results["embedding"]["filled"] == 1
+        for name in ["orphan_cleanup", "security", "category", "embedding"]:
+            assert re.fullmatch(r"\d{2}:\d{2}:\d{2}", results[name]["duration"]), name
 
-    def test_save_remediation_result_file_writes_document(self, tmp_path):
-        """每轮补齐结果写 remediation-<时间戳>.json，统计字段带 <key>_note。"""
-        started = datetime(2026, 10, 29, 8, 0, 0)
+
+class TestRunRemediationAndSave:
+    async def test_saves_remediation_result_file(self, tmp_path):
+        """补齐结果单独落盘 remediation-<ts>.json，各任务字段带 <key>_note。"""
+        import json as json_lib
+
+        result = {
+            "security": {"total": 2, "triggered": 2, "failed": 0, "skipped": None, "duration": "00:00:05"},
+            "category": {"total": 0, "filled": 0, "unclassified": 0, "failed": 0, "skipped": None},
+            "embedding": {
+                "total": 1,
+                "indexed": 1,
+                "failed_batches": 0,
+                "failed_rows": 0,
+                "skipped_empty": 0,
+                "stale_skipped": 0,
+            },
+        }
+        with patch.object(remediation, "run_remediations", AsyncMock(return_value=result)):
+            saved = await remediation.run_remediation_and_save(result_dir=str(tmp_path))
+
+        assert saved == result
+        files = list(tmp_path.rglob("remediation-*.json"))
+        assert len(files) == 1
+        document = json_lib.loads(files[0].read_text(encoding="utf-8"))
+
+        security = document["remediation_run"]["security"]
+        assert security["triggered"] == 2
+        assert security["triggered_note"] == "本轮成功重新触发 Jenkins 检测的行数"
+        assert security["duration"] == "00:00:05"
+        assert security["duration_note"] == "本任务耗时"
+        assert document["remediation_run"]["category"]["filled_note"] == "本轮成功写入分类的行数"
+        assert document["remediation_run"]["embedding"]["indexed_note"] == "本轮成功写入 embedding 的行数"
+        assert "started_at" in document
+        assert "finished_at" in document
+
+
+class TestRemediationScheduler:
+    async def test_skips_round_when_past_worker_end_time(self, monkeypatch):
+        """worker.end_time 只约束定时轮：首轮补跑不受截止，第二轮到点后跳过。"""
+        import asyncio
+        from datetime import datetime
+        from types import SimpleNamespace
+
+        from src.jobs.remediation_scheduler import RemediationScheduler
+
+        round_done = asyncio.Event()
+        scheduler = RemediationScheduler(
+            round_done,
+            worker=SimpleNamespace(
+                start_time="00:00", end_time="08:00", timezone="Asia/Shanghai"
+            ),
+        )
+        run = AsyncMock()
+        monkeypatch.setattr(
+            "src.jobs.remediation_scheduler.run_remediation_and_save", run
+        )
+        monkeypatch.setattr(
+            "src.jobs.remediation_scheduler.now_in",
+            lambda tz: datetime(2026, 1, 1, 9, 0),
+        )
+        round_done.set()
+        await scheduler.start()
+        # 启动首轮是补跑，不受 end_time 截止：即使已过 08:00 也必须执行
+        for _ in range(10):
+            if run.await_count >= 1:
+                break
+            await asyncio.sleep(0)
+        assert run.await_count == 1
+
+        # 第二轮（定时轮）已过 end_time：跳过执行，但 round_done 仍置位
+        round_done.set()
+        for _ in range(5):
+            await asyncio.sleep(0)
+        assert run.await_count == 1
+        assert scheduler.round_done.is_set() is True
+        await scheduler.stop()
+
+    async def test_triggers_remediation_after_round_done(self):
+        """discover 每轮结束（round_done set）触发一次补齐，并 clear 信号防重入。"""
+        import asyncio
+
+        from src.jobs.remediation_scheduler import RemediationScheduler
+
+        round_done = asyncio.Event()
+        scheduler = RemediationScheduler(round_done)
+        run_remediation = AsyncMock(return_value={"security": {"total": 0}})
 
         with patch(
-            "src.skills.discover_result.resolve_discover_result_dir",
-            return_value=tmp_path,
+            "src.jobs.remediation_scheduler.run_remediation_and_save",
+            run_remediation,
         ):
-            remediation._save_remediation_result_file(
-                {"security": {"total": 2, "triggered": 2, "failed": 0, "skipped": None}},
-                started,
-                run_started=100.0,
-            )
+            await scheduler.start()
+            round_done.set()
+            # 等后台任务消费信号并执行一轮（信号已 set，wait 立即返回）
+            for _ in range(10):
+                if run_remediation.await_count >= 1:
+                    break
+                await asyncio.sleep(0)
+            await scheduler.stop()
 
-        files = list(tmp_path.glob("remediation-*.json"))
-        assert len(files) == 1
-        document = json.loads(files[0].read_text(encoding="utf-8"))
-        assert document["started_at"] == "2026-10-29T08:00:00"
-        assert "total_seconds" in document
-        security = document["remediation_run"]["security"]
-        assert security["total"] == 2
-        assert security["total_note"]
-        assert security["skipped"] is None
+        run_remediation.assert_awaited_once()
+        # 消费后 clear，避免同一信号重复触发
+        assert round_done.is_set() is False
+        # 每轮补齐结束置位 round_done，供 license 全量重判 / LLM 复核等待
+        assert scheduler.round_done.is_set() is True
+
+    async def test_stop_sets_round_done_without_round(self):
+        """即使未触发任何补齐轮，stop 也置位 round_done，避免等待方挂起。"""
+        import asyncio
+
+        from src.jobs.remediation_scheduler import RemediationScheduler
+
+        round_done = asyncio.Event()
+        scheduler = RemediationScheduler(round_done)
+        await scheduler.start()
+        assert scheduler.round_done.is_set() is False
+        await scheduler.stop()
+        assert scheduler.round_done.is_set() is True
 
 
 class TestSecurityBackfill:

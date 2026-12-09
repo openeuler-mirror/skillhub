@@ -46,6 +46,25 @@ def next_daily(now: datetime, start: tuple[int, int]) -> datetime:
     return candidate
 
 
+def window_deadline(
+    now: datetime, start: tuple[int, int], end: tuple[int, int]
+) -> datetime:
+    """当前任务窗口的截止时刻。
+
+    ``end`` 晚于 ``start`` 时取当天；``end <= start`` 视为跨零点窗口，
+    取次日 ``end``。返回的时刻可能已经过去，由调用方判断是否超时。
+    """
+    window_start = now.replace(
+        hour=start[0], minute=start[1], second=0, microsecond=0
+    )
+    if window_start > now:
+        window_start -= timedelta(days=1)
+    deadline = window_start.replace(hour=end[0], minute=end[1])
+    if deadline <= window_start:
+        deadline += timedelta(days=1)
+    return deadline
+
+
 def resolve_window(
     now: datetime, start: tuple[int, int], end: tuple[int, int]
 ) -> tuple[datetime, datetime] | None:

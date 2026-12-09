@@ -19,6 +19,7 @@ from src.security.audit_review.log import get_logger
 from src.security.audit_review.metrics import current_audit
 from src.security.audit_review.prompt import (
     _EMPTY_VERDICT_REMINDER,
+    _INVALID_JSON_REMINDER,
     SYSTEM_PROMPT,
     LLMReviewError,
     _extract_json_object,
@@ -27,6 +28,14 @@ from src.security.audit_review.prompt import (
 from src.security.audit_review.queue import _RateLimiter
 
 logger = get_logger("llm")
+
+
+def _parse_verdicts(content: str) -> tuple[list[dict[str, Any]], str]:
+    """解析模型响应为 verdict 列表；返回 (verdicts, 错误描述)。"""
+    try:
+        return _normalise_verdicts(_extract_json_object(content)), ""
+    except LLMReviewError as exc:
+        return [], str(exc)
 
 
 async def call_llm_json(
@@ -42,18 +51,26 @@ async def call_llm_json(
         {"role": "user", "content": prompt},
     ]
     content = await post(client, limiter, messages)
-    verdicts = _normalise_verdicts(_extract_json_object(content))
+    verdicts, parse_error = _parse_verdicts(content)
     if verdicts:
         return verdicts
 
-    # 合法但空的判定不能当成“全部误报”，追加纠正提示重试一次
-    logger.debug("empty verdicts for expected=%d; retrying with reminder", expected)
+    # 合法但空的判定不能当成“全部误报”，非法 JSON 同样按瞬时失败处理：
+    # 追加对应纠正提示重试一次。
+    reminder = _INVALID_JSON_REMINDER if parse_error else _EMPTY_VERDICT_REMINDER
+    logger.debug(
+        "retrying LLM after %s for expected=%d",
+        parse_error or "empty verdicts",
+        expected,
+    )
     retry_messages = [
         messages[0],
-        {"role": "user", "content": prompt + _EMPTY_VERDICT_REMINDER},
+        {"role": "user", "content": prompt + reminder},
     ]
     content = await post(client, limiter, retry_messages)
-    verdicts = _normalise_verdicts(_extract_json_object(content))
+    verdicts, parse_error = _parse_verdicts(content)
+    if parse_error and expected > 0:
+        raise LLMReviewError(f"model response still invalid after reminder: {parse_error}")
     if not verdicts and expected > 0:
         raise LLMReviewError("model returned no verdicts after reminder")
     return verdicts

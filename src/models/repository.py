@@ -20,6 +20,7 @@ from src.models.orm import (
     SkillRepoModel,
     SkillVersion,
 )
+from src.skills.skill_readiness import is_skill_complete
 
 logger = logging.getLogger(__name__)
 
@@ -35,7 +36,9 @@ class SkillRepoRepository:
 
     async def list_skill_repositories(self) -> list[SkillRepoModel]:
         result = await self.session.execute(
-            select(SkillRepoModel).order_by(SkillRepoModel.created_at.desc())
+            select(SkillRepoModel)
+            .where(SkillRepoModel.is_soft_deleted.is_(False))
+            .order_by(SkillRepoModel.created_at.desc())
         )
         return list(result.scalars().all())
 
@@ -130,15 +133,20 @@ class SkillRepoRepository:
         return repository
 
     async def reconcile_skill_nums(self, commit: bool = True) -> int:
-        """按 skills 表实际行数重算全部 skill_repos.skill_num，返回修正行数。
+        """按可见口径重算全部 skill_repos.skill_num，返回修正行数。
 
-        口径与扫描写入的 ``unique_skill_count`` 一致（仓库下 skill 行数）。
-        仅更新当前值不等于实际值的行，天然幂等；用于扫描落库后的
-        统计自愈（手工删数据、历史漂移等）。
+        可见性规则与 ``count_skills`` / ``get_contributor_skills`` / 扫描写入的
+        ``unique_skill_count`` 一致（字段完备 is_complete 且未下架
+        is_soft_deleted=false），与扫描写入和贡献者统计同口径，不会在扫描与统计重算
+        之间互相翻转。仅更新当前值不等于聚合值的行，天然幂等。
         """
         skill_count = (
             select(func.count(Skill.id))
-            .where(Skill.skill_repo_id == SkillRepoModel.id)
+            .where(
+                Skill.skill_repo_id == SkillRepoModel.id,
+                Skill.is_complete.is_(True),
+                Skill.is_soft_deleted.is_(False),
+            )
             .scalar_subquery()
         )
         result = await self.session.execute(
@@ -163,11 +171,12 @@ class SkillRepoRepository:
     async def delete_skill_repositories(self, repository_ids: list[str | uuid.UUID]) -> int:
         """批量删除仓库及其级联数据，返回删除的仓库行数。
 
-        skills / skill_versions 通过外键 CASCADE 自动删除，但
-        security_audits 和 download_history 使用 resource_type + resource_id
-        软关联（无外键），需要先按仓库收集 skill 与 skill_versions 的 UUID
-        批量清理（security_audits 对 tag 版本同样按 resource_type='skill'
-        + 版本 UUID 落记录），否则留下孤儿数据。
+        skills / skill_versions 显式删除后再删仓库，不依赖外键 CASCADE
+        （生产库外键未按 ondelete='CASCADE' 生效时，依赖级联会留下孤儿行并
+        触发 skill_id 唯一键冲突）；security_audits 和 download_history 使用
+        resource_type + resource_id 软关联（无外键），需要先按仓库收集 skill
+        与 skill_versions 的 UUID 批量清理（security_audits 对 tag 版本同样按
+        resource_type='skill' + 版本 UUID 落记录），否则留下孤儿数据。
         """
         if not repository_ids:
             return 0
@@ -193,6 +202,16 @@ class SkillRepoRepository:
         if resource_ids:
             related_deleted = await SkillRepository(self.session).delete_skill_related_records(resource_ids)
 
+        # 显式删除子表 rows 再删仓库，避免依赖外键 CASCADE（见方法 docstring）。
+        # skill_versions 可能引用 skills，先删版本再删 skill，最后删仓库。
+        if version_ids:
+            await self.session.execute(
+                delete(SkillVersion).where(SkillVersion.id.in_(version_ids))
+            )
+        if skill_ids:
+            await self.session.execute(
+                delete(Skill).where(Skill.id.in_(skill_ids))
+            )
         result = await self.session.execute(
             delete(SkillRepoModel).where(SkillRepoModel.id.in_(repo_ids))
         )
@@ -207,6 +226,62 @@ class SkillRepoRepository:
             related_deleted,
         )
         return deleted
+
+    async def soft_delete_skill_repositories(
+        self, repository_ids: list[str | uuid.UUID],
+    ) -> int:
+        """软删除（隐藏）仓库及其技能，返回实际隐藏的仓库行数。幂等。
+
+        与 ``delete_skill_repositories`` 的硬删除不同：skill / skill_versions
+        行全部保留，仅把名下 skills 与 skill_repos 的 ``is_soft_deleted`` 置 true，
+        展示/统计读路径据此隐藏。只更新当前 is_soft_deleted=false 的行，已隐藏的
+        不计入 rowcount。
+        """
+        if not repository_ids:
+            return 0
+        repo_ids = [self._coerce_repository_id(item) for item in repository_ids]
+        logger.info(
+            "Batch soft-delete skill repos: repo_count=%d, repo_ids=%s",
+            len(repo_ids),
+            repo_ids,
+        )
+
+        # 1) 把名下 skills 的 is_soft_deleted 置 true
+        await self.session.execute(
+            update(Skill)
+            .where(
+                Skill.skill_repo_id.in_(repo_ids),
+                Skill.is_soft_deleted.is_(False),
+            )
+            .values(is_soft_deleted=True)
+        )
+        # 2) 把 skill_repos 的 is_soft_deleted 置 true
+        result = await self.session.execute(
+            update(SkillRepoModel)
+            .where(
+                SkillRepoModel.id.in_(repo_ids),
+                SkillRepoModel.is_soft_deleted.is_(False),
+            )
+            .values(is_soft_deleted=True)
+        )
+        await self.session.flush()
+        await self.session.commit()
+        hidden = int(result.rowcount or 0)
+        logger.info(
+            "Batch soft-delete skill repos done: skill_repos_hidden=%d",
+            hidden,
+        )
+        return hidden
+
+    async def purge_soft_deleted_skill_repositories(self) -> int:
+        """物理删除所有已软删除（is_soft_deleted=true）的仓库及其级联数据，返回删除仓库数。"""
+        result = await self.session.execute(
+            select(SkillRepoModel.id).where(SkillRepoModel.is_soft_deleted.is_(True))
+        )
+        repo_ids = [row[0] for row in result.all()]
+        if not repo_ids:
+            return 0
+        return await self.delete_skill_repositories(repo_ids)
 
     async def get_skill_repository_by_id(
         self,
@@ -302,8 +377,10 @@ class SkillRepository:
         skill_id_prefix: str | None = None,
         security_level: list[str] | None = None,
     ):
-        # 全局规则：排除未检测（risk_score 为空）的 Skill，不进入列表
-        query = query.where(skill_model.risk_score.is_not(None))
+        # 全局规则：仅展示字段完备（is_complete=True）且未下架（is_soft_deleted=False）的 Skill。
+        # is_complete 只由必填字段决定，license / license_compliant 不参与可见性。
+        query = query.where(skill_model.is_complete.is_(True))
+        query = query.where(skill_model.is_soft_deleted.is_(False))
         if category:
             conditions = []
             normal_cats = []
@@ -351,8 +428,9 @@ class SkillRepository:
     def _latest_unique_skills_subquery(self):
         return (
             select(Skill)
-            # 全局规则：统计排除未检测（risk_score 为空）的 Skill，与列表保持一致
-            .where(Skill.risk_score.is_not(None))
+            # 统计排除脏数据，与列表保持一致（字段完备且未下架）
+            .where(Skill.is_complete.is_(True))
+            .where(Skill.is_soft_deleted.is_(False))
             .order_by(desc(Skill.updated_at), desc(Skill.created_at))
             .subquery()
         )
@@ -410,6 +488,34 @@ class SkillRepository:
             select(Skill)
             .options(selectinload(Skill.skill_repo))
             .where(Skill.skill_id == skill_id)
+        )
+        return result.scalar_one_or_none()
+
+    async def get_visible_by_skill_id(self, skill_id: str) -> Skill | None:
+        """仅返回字段完备（is_complete）且未下架（is_soft_deleted=false）的 Skill。
+
+        展示读路径（详情/版本/下载）使用；内部写路径（查重、计数、审计）
+        用无过滤的 ``get_by_skill_id``，避免把已下架行误判为不存在。
+        """
+        result = await self.session.execute(
+            select(Skill).where(
+                Skill.skill_id == skill_id,
+                Skill.is_complete.is_(True),
+                Skill.is_soft_deleted.is_(False),
+            )
+        )
+        return result.scalar_one_or_none()
+
+    async def get_visible_with_repository_by_skill_id(self, skill_id: str) -> Skill | None:
+        """同 :meth:`get_visible_by_skill_id`，额外预加载 ``skill_repo``。"""
+        result = await self.session.execute(
+            select(Skill)
+            .options(selectinload(Skill.skill_repo))
+            .where(
+                Skill.skill_id == skill_id,
+                Skill.is_complete.is_(True),
+                Skill.is_soft_deleted.is_(False),
+            )
         )
         return result.scalar_one_or_none()
 
@@ -545,6 +651,7 @@ class SkillRepository:
         tagged_skills: list[SkillVersion],
         *,
         commit: bool = True,
+        all_tags: list[str] | None = None,
     ) -> tuple[list[Skill], list[SkillVersion]]:
         """Sync skills/versions for one repository, retrying once on a dead connection.
 
@@ -564,6 +671,7 @@ class SkillRepository:
         try:
             return await self._store_skills_and_versions_once(
                 skill_repo_id, latest_skills, tagged_skills, commit=commit,
+                all_tags=all_tags,
             )
         except InterfaceError as exc:
             logger.warning(
@@ -579,6 +687,7 @@ class SkillRepository:
                 pass
             return await self._store_skills_and_versions_once(
                 skill_repo_id, latest_skills, tagged_skills, commit=commit,
+                all_tags=all_tags,
             )
 
     async def _store_skills_and_versions_once(
@@ -588,6 +697,7 @@ class SkillRepository:
         tagged_skills: list[SkillVersion],
         *,
         commit: bool = True,
+        all_tags: list[str] | None = None,
     ) -> tuple[list[Skill], list[SkillVersion]]:
         existing_result = await self.session.execute(
             select(Skill)
@@ -608,13 +718,19 @@ class SkillRepository:
         scanned_ids = set(scanned_skills)
         existing_ids = set(existing_skills)
 
+        # 仓库内 skill 文件消失 → 软删除（is_soft_deleted=True），行与关联保留。
+        # 与 catalog 下架口径一致；重新出现时在下方循环恢复可见。只更新
+        # 当前未下架的行，已下架的不重复计入。
         removed_ids = existing_ids - scanned_ids
         if removed_ids:
             await self.session.execute(
-                delete(Skill).where(
+                update(Skill)
+                .where(
                     Skill.skill_repo_id == skill_repo_id,
                     Skill.skill_id.in_(removed_ids),
+                    Skill.is_soft_deleted.is_(False),
                 )
+                .values(is_soft_deleted=True)
             )
 
         for skill_id in scanned_ids:
@@ -626,6 +742,13 @@ class SkillRepository:
                 continue
             skill.id = existing_skill.id
             if self._is_content_unchanged(existing_skill, skill):
+                # 内容未变但此前被软删除（catalog 下架后重新出现），恢复可见
+                if existing_skill.is_soft_deleted:
+                    await self.session.execute(
+                        update(Skill)
+                        .where(Skill.id == existing_skill.id)
+                        .values(is_soft_deleted=False)
+                    )
                 continue
             await self.session.execute(
                 update(Skill)
@@ -634,7 +757,7 @@ class SkillRepository:
                     **self._build_summary_update_values(
                         skill,
                         download_count=existing_skill.download_count,
-                        risk_score=existing_skill.risk_score,
+                        license_compliant=existing_skill.license_compliant,
                     )
                 )
             )
@@ -653,14 +776,27 @@ class SkillRepository:
             if version.skill_id
         }
 
-        removed_version_ids = [
-            existing_versions[key].id
-            for key in set(existing_versions) - set(scanned_versions)
-        ]
+        all_tags_set = set(all_tags or [])
+        removed_version_ids: list[uuid.UUID] = []
+        for key, existing_version in existing_versions.items():
+            if key in scanned_versions:
+                continue
+            # tag 版本：仅当该 tag 已从仓库全量 tag 名单消失才删除。扫描只取
+            # top-N tag，若按「不在本次扫描结果」直接删，会把落在窗口之外但
+            # 仍然存在的 tag 版本误删（历史版本 churn）。
+            if existing_version.extra_metadata.get('version_source') == 'tag':
+                if existing_version.version not in all_tags_set:
+                    removed_version_ids.append(existing_version.id)
+            else:
+                # metadata 版本：不在本次扫描即视为已删除（HEAD 始终扫描）。
+                removed_version_ids.append(existing_version.id)
         if removed_version_ids:
             await self.session.execute(
                 delete(SkillVersion).where(SkillVersion.id.in_(removed_version_ids))
             )
+            # 清理被删版本的软关联（security_audits / download_history 无外键，
+            # 不会级联；否则会留下孤儿数据）
+            await self.delete_skill_related_records(removed_version_ids)
 
         for version_key, version in scanned_versions.items():
             version.skill_repo_id = skill_repo_id
@@ -678,7 +814,6 @@ class SkillRepository:
                     **self._build_summary_update_values(
                         version,
                         download_count=existing_version.download_count,
-                        risk_score=existing_version.risk_score,
                     )
                 )
             )
@@ -707,15 +842,32 @@ class SkillRepository:
         representative: Skill | SkillVersion,
         *,
         download_count: int,
-        risk_score: Any,
+        license_compliant: int | None = None,
     ) -> dict[str, Any]:
         """内容变化时的整行更新值。
 
-        ``download_count`` / ``risk_score`` 保留已有值：前者由 popularity 任务
-        维护、后者由安全审计（Jenkins 收集器）回写，均不是本次扫描的产物，
-        用新解析对象的默认值（None）覆盖会丢失已完成的审计分数。
+        仅在 ``_is_content_unchanged`` 判定内容已变化后调用（新行直接 add，
+        不会走到这里），因此这里列出的字段应覆盖扫描解析出的可变列；
+        由其他任务维护的列例外（见下）。
+
+        ``download_count`` 保留已有值：由 popularity 任务维护，不是本次扫描的
+        产物，用新解析对象的默认值覆盖会丢失已统计的下载计数。
+
+        ``risk_score`` 写扫描实得值（``representative.risk_score``）：内容变化时
+        扫描已重新触发审计，异步模式下该值暂时为 ``None``（由 Jenkins 收集器
+        稍后回填），同步或缓存命中则为新分。不复用旧内容的评分，避免旧分与
+        新内容（新 tree_hash）误绑定。
+
+        ``license`` / ``license_compliant`` 由 discover 扫描时的 license 判定
+        维护，但 **只有本轮确实完成了检查时才写入**：``SkillScanner``
+        会在记录上标记 ``_license_checked``，未完成检查（准入清单不可用、
+        仓库不可读等）时保留数据库原值，避免把基础设施问题写成“无 license /
+        不合规”。
+
+        其余字段（名称、描述、版本、tree_hash、内容等）都是本次扫描的结果，
+        直接使用 ``representative`` 上的新值。
         """
-        return {
+        values = {
             "skill_repo_id": representative.skill_repo_id,
             "skill_id": representative.skill_id,
             "name": representative.name,
@@ -732,15 +884,33 @@ class SkillRepository:
             "platform": representative.platform,
             "extra_metadata": representative.extra_metadata,
             "content": representative.content,
-            "risk_score": risk_score,
+            "risk_score": representative.risk_score,
             "download_count": download_count,
             "rating": representative.rating,
             "updated_at": datetime.now(timezone.utc),
             "last_indexed_at": None,
             "embedding": None,
         }
+        # 只有拿到确定结论才覆盖 license 两列；两个字段必须成对写入，
+        # 避免出现“新类型 + 旧结论”的错配。
+        if getattr(representative, "_license_checked", False):
+            values["license"] = representative.license
+            values["license_compliant"] = representative.license_compliant
+        # 仅 Skill 具备可见性标志；SkillVersion 无此二列。内容变化时按本次
+        # 扫描结果重算完备性、并复位下架标志（在 catalog 中即恢复可见）。
+        if isinstance(representative, Skill):
+            # 重算 is_complete 时 license 部分必须用 DB 现值：representative
+            # 是扫描新建对象，license_compliant 恒为 None（license 由 license
+            # 任务独占维护、discover 不写），直接判会把 license==0 的行误判为
+            # 完备并重新暴露到列表/搜索。license_compliant 不进 values（见
+            # docstring），仅用于本次完备性判定。
+            representative.license_compliant = license_compliant
+            values["is_complete"] = is_skill_complete(representative)
+            values["is_soft_deleted"] = False
+        return values
 
     async def get_versions_by_base_skill(self, source_url: str | None, skill_id: str) -> list[SkillVersion]:
+        # 版本列表不做 license 可见性过滤：license / license_compliant 仅记录。
         query = select(SkillVersion)
         query = query.where(SkillVersion.skill_id == skill_id)
         if source_url:
@@ -874,7 +1044,8 @@ class SkillRepository:
         base_filter = and_(
             Skill.source == source,
             Skill.author == author,
-            Skill.risk_score.is_not(None),
+            Skill.is_complete.is_(True),
+            Skill.is_soft_deleted.is_(False),
         )
 
         stats_result = await self.session.execute(
@@ -954,6 +1125,93 @@ class SkillRepository:
         await self.session.flush()
         return int(audit_result.rowcount or 0) + int(history_result.rowcount or 0)
 
+    async def delete_dangling_audits(self, commit: bool = True) -> int:
+        """删除 resource_id 找不到任何 skill / skill_version 的悬空 security_audits。
+
+        历史遗留：早期删 skill/version 时 delete_skill_related_records 未覆盖所有
+        路径（如 store 的 diff 删版本），留下 resource_id 悬空的审计行。这些行
+        resource_id 为已删除行的旧 UUID（uuid4 不复用），永久无归属。幂等，
+        无悬空时零改动。返回删除的 audit 行数。
+        """
+        dangling_ids_result = await self.session.execute(
+            select(SecurityAudit.id)
+            .outerjoin(Skill, Skill.id == SecurityAudit.resource_id)
+            .outerjoin(SkillVersion, SkillVersion.id == SecurityAudit.resource_id)
+            .where(
+                SecurityAudit.resource_type == "skill",
+                Skill.id.is_(None),
+                SkillVersion.id.is_(None),
+            )
+        )
+        dangling_ids = [row[0] for row in dangling_ids_result.all()]
+        if not dangling_ids:
+            return 0
+
+        audit_result = await self.session.execute(
+            delete(SecurityAudit).where(SecurityAudit.id.in_(dangling_ids))
+        )
+        if commit:
+            await self.session.commit()
+        else:
+            await self.session.flush()
+        deleted = int(audit_result.rowcount or 0)
+        logger.info("Deleted dangling security_audits: %d", deleted)
+        return deleted
+
+    async def delete_orphan_skills(self, commit: bool = True) -> int:
+        """删除 skill_repo_id 指向不存在仓库的孤儿 skill / skill_version 及软关联。
+
+        修复历史遗留：仓库删除时若外键 CASCADE 未生效，会留下 skill_repo_id
+        指向已删仓库的孤儿行，导致后续重建同 skill_id 时触发唯一键冲突。幂等，
+        无孤儿时不做任何改动。返回删除的 skill 行数。
+        """
+        repo_exists = (
+            select(SkillRepoModel.id)
+            .where(SkillRepoModel.id == Skill.skill_repo_id)
+            .exists()
+        )
+        orphan_skill_ids_result = await self.session.execute(
+            select(Skill.id).where(~repo_exists)
+        )
+        orphan_skill_ids = [row[0] for row in orphan_skill_ids_result.all()]
+
+        version_repo_exists = (
+            select(SkillRepoModel.id)
+            .where(SkillRepoModel.id == SkillVersion.skill_repo_id)
+            .exists()
+        )
+        orphan_version_ids_result = await self.session.execute(
+            select(SkillVersion.id).where(~version_repo_exists)
+        )
+        orphan_version_ids = [row[0] for row in orphan_version_ids_result.all()]
+
+        resource_ids = [*orphan_skill_ids, *orphan_version_ids]
+        related_deleted = 0
+        if resource_ids:
+            related_deleted = await self.delete_skill_related_records(resource_ids)
+
+        deleted = 0
+        if orphan_version_ids:
+            await self.session.execute(
+                delete(SkillVersion).where(SkillVersion.id.in_(orphan_version_ids))
+            )
+        if orphan_skill_ids:
+            deleted_result = await self.session.execute(
+                delete(Skill).where(Skill.id.in_(orphan_skill_ids))
+            )
+            deleted = int(deleted_result.rowcount or 0)
+        if commit:
+            await self.session.commit()
+        else:
+            await self.session.flush()
+        logger.info(
+            "Deleted orphan skills: skills=%d, versions=%d, related_records=%d",
+            deleted,
+            len(orphan_version_ids),
+            related_deleted,
+        )
+        return deleted
+
     async def delete(self, skill_id: str) -> bool:
         # 先查出 skill 与其 tag 版本的 UUID，用于清理软关联表
         # （security_audits 对 tag 版本同样按 resource_type='skill' + 版本 UUID 落记录）
@@ -986,11 +1244,11 @@ class SkillRepository:
     ) -> int:
         """删除仓库下 skill_id 不在期望集合内的 skill 及其版本，返回删除的 skill 行数。
 
-        与 ``store_skills_and_versions`` 的 diff 删除同口径，但额外清理
-        security_audits / download_history 软关联（store 的 diff 删除不清理，
-        会留下孤儿数据）。用于扫描前的「同步删除」：catalog 中撤销登记的
-        ``skills[].skill_url`` / ``local_skills`` 条目对应的 skill 据此删除，
-        即使远端仓库 commit 未变化（``discover`` 的 commit 短路会跳过扫描）。
+        与 ``store_skills_and_versions`` 的 diff 删除同口径，均会清理
+        security_audits / download_history 软关联。用于扫描前的「同步删除」：
+        catalog 中撤销登记的 ``skills[].skill_url`` / ``local_skills`` 条目对应
+        的 skill 据此删除，即使远端仓库 commit 未变化（``discover`` 的 commit
+        短路会跳过扫描）。
         """
         if not expected_skill_ids:
             return 0
@@ -1024,6 +1282,73 @@ class SkillRepository:
 
         # 清理 security_audits / download_history 软关联（无外键，不会级联）
         await self.delete_skill_related_records([*removed_uuids, *version_ids])
+        await self.session.commit()
+        return len(removed_uuids)
+
+    async def soft_delete_skills_not_in_skill_ids(
+        self, skill_repo_id: uuid.UUID, expected_skill_ids: set[str],
+    ) -> int:
+        """软删除（隐藏）仓库下 skill_id 不在期望集合内的 skill，返回隐藏行数。幂等。
+
+        与 ``delete_skills_not_in_skill_ids`` 同口径，但仅把匹配 skill 的
+        ``is_soft_deleted`` 置 true（不删除行，也不处理 skill_versions——其所属
+        base skill 已隐藏）。只更新当前 is_soft_deleted=false 的行，已隐藏的不计入。
+        """
+        if not expected_skill_ids:
+            return 0
+        removed_result = await self.session.execute(
+            select(Skill.id).where(
+                Skill.skill_repo_id == skill_repo_id,
+                Skill.skill_id.not_in(expected_skill_ids),
+                Skill.is_soft_deleted.is_(False),
+            )
+        )
+        removed_uuids = [row[0] for row in removed_result.all()]
+        if not removed_uuids:
+            return 0
+
+        await self.session.execute(
+            update(Skill)
+            .where(
+                Skill.id.in_(removed_uuids),
+                Skill.is_soft_deleted.is_(False),
+            )
+            .values(is_soft_deleted=True)
+        )
+        await self.session.flush()
+        await self.session.commit()
+        return len(removed_uuids)
+
+    async def purge_soft_deleted_skills(self) -> int:
+        """物理删除所有已软删除（is_soft_deleted=true）的 skill 及其版本与软关联，返回删除 skill 数。"""
+        rows = (
+            await self.session.execute(
+                select(Skill.id, Skill.skill_id, Skill.skill_repo_id).where(
+                    Skill.is_soft_deleted.is_(True)
+                )
+            )
+        ).all()
+        if not rows:
+            return 0
+        removed_uuids = [r[0] for r in rows]
+        skill_ids = [r[1] for r in rows]
+        repo_ids = {r[2] for r in rows}
+
+        version_result = await self.session.execute(
+            select(SkillVersion.id).where(
+                SkillVersion.skill_repo_id.in_(repo_ids),
+                SkillVersion.skill_id.in_(skill_ids),
+            )
+        )
+        version_uuids = [row[0] for row in version_result.all()]
+
+        await self.session.execute(delete(Skill).where(Skill.id.in_(removed_uuids)))
+        if version_uuids:
+            await self.session.execute(
+                delete(SkillVersion).where(SkillVersion.id.in_(version_uuids))
+            )
+        await self.session.flush()
+        await self.delete_skill_related_records([*removed_uuids, *version_uuids])
         await self.session.commit()
         return len(removed_uuids)
 
@@ -1279,14 +1604,17 @@ class ContributorRepository:
         """统计贡献者名下可见 skill 数（含同 author 的其他仓库）。
 
         可见性规则与 ``SkillRepository.get_contributor_skills`` 一致
-        （risk_score 已审计非空）。同一事务内可看到本次扫描未 commit 的写入，
-        因此扫描流程 store_skills_and_versions 之后调用即可拿到最新值。
+        （字段完备 is_complete 且未下架 is_soft_deleted=false）。license /
+        license_compliant 仅记录，不参与可见性。同一事务内可看到本次扫描
+        未 commit 的写入，因此扫描流程 store_skills_and_versions 之后调用
+        即可拿到最新值。
         """
         result = await self.session.execute(
             select(func.count(Skill.id)).where(
                 Skill.source == source,
                 Skill.author == author,
-                Skill.risk_score.is_not(None),
+                Skill.is_complete.is_(True),
+                Skill.is_soft_deleted.is_(False),
             )
         )
         return int(result.scalar() or 0)
@@ -1295,16 +1623,17 @@ class ContributorRepository:
         """按 skills 表可见口径重算全部 contributors.skill_count，返回修正行数。
 
         可见性规则与 ``count_skills`` / ``get_contributor_skills`` 一致
-        （risk_score 非空），与扫描 upsert 时的聚合口径相同，不会在
-        扫描与自愈之间来回翻转。仅更新当前值不等于聚合值的行，
-        天然幂等；用于扫描落库后的统计自愈（手工删数据、历史漂移等）。
+        （字段完备 is_complete 且未下架 is_soft_deleted=false），与扫描 upsert 时的
+        聚合口径相同，不会在扫描与统计重算之间来回翻转。仅更新当前值不等于
+        聚合值的行，天然幂等；用于扫描落库后的统计重算（手工删数据、历史漂移等）。
         """
         visible_count = (
             select(func.count(Skill.id))
             .where(
                 Skill.source == Contributor.source,
                 Skill.author == Contributor.author,
-                Skill.risk_score.is_not(None),
+                Skill.is_complete.is_(True),
+                Skill.is_soft_deleted.is_(False),
             )
             .scalar_subquery()
         )
@@ -1413,12 +1742,14 @@ class ContributorRepository:
                 platform_counts[p] = int(c)
 
         # Correlated subquery: total downloads across the contributor's skills
+        # 口径与 contributor 可见性一致（字段完备且未下架）
         downloads_sq = (
             select(func.coalesce(func.sum(Skill.download_count), 0))
             .where(
                 Skill.source == Contributor.source,
                 Skill.author == Contributor.author,
-                Skill.risk_score.is_not(None),
+                Skill.is_complete.is_(True),
+                Skill.is_soft_deleted.is_(False),
             )
             .correlate(Contributor)
             .scalar_subquery()
