@@ -457,7 +457,7 @@ class AuditLLMReviewScheduler(ChainedTaskRunner):
         review = SecurityAudit.details["llm_review"]
         # skill_versions 无 is_soft_deleted / is_complete 字段，其可见性继承自所属
         # skills；用父 skill 别名按可见口径过滤版本审计。
-        ParentSkill = aliased(Skill)
+        parent_skill = aliased(Skill)
         # 排序优先级：社区 SIG 绝对优先 -> 风险等级高的优先 -> 命中数少的优先
         # -> 入库时间早的优先。keyset 游标必须是五元组，否则翻页会重复或漏记录。
         issue_count = func.jsonb_array_length(
@@ -498,7 +498,7 @@ class AuditLLMReviewScheduler(ChainedTaskRunner):
                 Skill.id.is_not(None),
                 and_(
                     SkillVersion.id.is_not(None),
-                    ParentSkill.id.is_not(None),
+                    parent_skill.id.is_not(None),
                 ),
             ),
         ]
@@ -570,11 +570,11 @@ class AuditLLMReviewScheduler(ChainedTaskRunner):
             )
             .outerjoin(SkillVersion, SkillVersion.id == SecurityAudit.resource_id)
             .outerjoin(
-                ParentSkill,
+                parent_skill,
                 and_(
-                    ParentSkill.skill_id == SkillVersion.skill_id,
-                    ParentSkill.is_soft_deleted.is_(False),
-                    ParentSkill.is_complete.is_(True),
+                    parent_skill.skill_id == SkillVersion.skill_id,
+                    parent_skill.is_soft_deleted.is_(False),
+                    parent_skill.is_complete.is_(True),
                 ),
             )
             .where(*conditions)

@@ -18,14 +18,14 @@ CATALOG_PLATFORMS = ("personal", "community", "enterprise")
 logger = logging.getLogger(__name__)
 
 
-def sync_openEuler_skills_repo() -> Path:
+def sync_openEuler_skills_repo() -> Path:  # noqa: N802  # openEuler 为品牌专有名词
     """Return the local openEuler-skills checkout, cloning it when absent."""
     from src.core.config import get_settings
     local_path = Path(get_settings().storage.local_path) / "skill-repositories" / "openEuler-skills"
-    openEuler_skills_path = local_path.expanduser()
-    openEuler_skills_path.parent.mkdir(parents=True, exist_ok=True)
-    GitOperations().sync_catalog_repository(openEuler_skills_path, OPENEULER_SKILLS_URL)
-    return openEuler_skills_path
+    openeuler_skills_path = local_path.expanduser()
+    openeuler_skills_path.parent.mkdir(parents=True, exist_ok=True)
+    GitOperations().sync_catalog_repository(openeuler_skills_path, OPENEULER_SKILLS_URL)
+    return openeuler_skills_path
 
 
 def _iter_catalog_entries(path: Path) -> Iterator[tuple[str, str, dict[str, Any]]]:
