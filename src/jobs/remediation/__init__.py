@@ -75,6 +75,8 @@ async def _run_orphan_cleanup() -> dict[str, Any]:
 async def _run_security() -> dict[str, Any]:
     from src.jobs.remediation.security import (
         LockBusyError as SecurityLockBusyError,
+    )
+    from src.jobs.remediation.security import (
         backfill_missing_security_audits,
     )
 
@@ -89,6 +91,8 @@ async def _run_security() -> dict[str, Any]:
 async def _run_category() -> dict[str, Any]:
     from src.jobs.remediation.category import (
         LockBusyError as CategoryLockBusyError,
+    )
+    from src.jobs.remediation.category import (
         backfill_missing_categories,
     )
 
@@ -107,6 +111,8 @@ async def _run_embedding() -> dict[str, Any]:
 
     from src.jobs.remediation.embedding_indexer import (
         LockBusyError as EmbeddingLockBusyError,
+    )
+    from src.jobs.remediation.embedding_indexer import (
         embed_missing,
     )
 

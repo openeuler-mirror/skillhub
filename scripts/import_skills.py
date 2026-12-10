@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 import os
 import re
-import yaml
-import httpx
 from pathlib import Path
-from datetime import datetime
 from typing import Any
+
+import httpx
+import yaml
 
 SKILLS_DIR = Path("/Users/duan/skills/official-skills")
 
@@ -60,7 +60,7 @@ def find_skills(base_dir: Path) -> list[tuple[Path, str, str, str, Path]]:
     """Returns (skill_md_path, skill_id, github_org, github_repo, repo_root)"""
     skills = []
 
-    for root, dirs, files in os.walk(base_dir):
+    for root, _dirs, files in os.walk(base_dir):
         root_path = Path(root)
 
         if "SKILL.md" in files:

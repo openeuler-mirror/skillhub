@@ -4,8 +4,8 @@ from src.models.orm import (
     DownloadHistory,
     SecurityAudit,
     Skill,
-    SkillVersion,
     SkillRepoModel,
+    SkillVersion,
 )
 from src.models.repository import (
     AgentRepository,

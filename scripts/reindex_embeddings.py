@@ -22,6 +22,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from src.core.config import get_settings  # noqa: E402
 from src.jobs.remediation.embedding_indexer import (  # noqa: E402
     BATCH_SIZE,
     LockBusyError,
@@ -30,7 +31,6 @@ from src.jobs.remediation.embedding_indexer import (  # noqa: E402
     reindex_all,
     reindex_skill,
 )
-from src.core.config import get_settings  # noqa: E402
 
 
 def batch_size(value: str) -> int:

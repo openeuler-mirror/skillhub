@@ -2,8 +2,8 @@
 
 import logging
 import re
-from collections import OrderedDict
 import time
+from collections import OrderedDict
 
 import httpx
 

@@ -5,7 +5,6 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 from src.core.config import get_settings
 
-
 _bearer = HTTPBearer(auto_error=False)
 
 

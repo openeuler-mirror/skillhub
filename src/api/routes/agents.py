@@ -3,8 +3,8 @@ from typing import Annotated, Any
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from src.models.repository import AgentRepository
 from src.core.database import get_db
+from src.models.repository import AgentRepository
 
 router = APIRouter()
 

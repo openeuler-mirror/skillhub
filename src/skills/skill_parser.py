@@ -16,7 +16,7 @@ if TYPE_CHECKING:
 
 
 def build_skill_md_url(
-    repo: "SkillRepoModel",
+    repo: SkillRepoModel,
     relative_path: str,
     ref: str | None = None,
 ) -> str | None:

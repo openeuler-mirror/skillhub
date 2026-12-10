@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 import re
-import subprocess
 import sys
+
 sys.path.insert(0, '/home/ubuntu/skillhub')
 
 from core.database import SyncSessionLocal
 from src.models.orm import Skill
+
 
 def parse_clawhub_url(url: str):
     """Parse clawskills.sh URL to get author and skill_name
