@@ -13,11 +13,11 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+from src.core.config import get_settings
 from src.skills.skill_parser import (
     parse_skill_frontmatter_text,
     should_skip_relative_path,
 )
-from src.core.config import get_settings
 
 _logger = logging.getLogger(__name__)
 settings = get_settings()
@@ -32,7 +32,7 @@ UNSUPPORTED_FILTER_MESSAGES = ( # 检测服务端不支持 partial clone filter 
     'filtering not recognized by server', # Git < 2.25 / 旧版 GitLab
     'server does not support filter', # Gitea / atomgit.com
 )
-# 禁止 git 弹出交互式认证提示: 
+# 禁止 git 弹出交互式认证提示:
 # 后台服务运行时没有 TTY，如果 git 遇到需要认证的私有仓库（或 token 过期），没有这个环境变量会 挂住等待输入 ，
 # 有它则直接失败返回，不会卡死进程
 GIT_NON_INTERACTIVE_ENV = {
@@ -533,9 +533,9 @@ class GitOperations:
                 env=env, timeout=GIT_CLONE_TIMEOUT_SECONDS, input=input_data,
             )
         except subprocess.CalledProcessError as exc:
-            raise self._sanitize_called_process_error(exc)
+            raise self._sanitize_called_process_error(exc) from exc
         except subprocess.TimeoutExpired as exc:
-            raise self._sanitize_timeout_error(exc)
+            raise self._sanitize_timeout_error(exc) from exc
         return result.stdout.strip()
 
     def _get_git_ref_commit_id(self, clone_dir: Path, ref: str) -> str | None:
@@ -631,7 +631,7 @@ class GitOperations:
             )
             if len(candidate_tags) > 1:
                 # 如果服务端支持 filter（partial clone），就只拉这几个 tag 的对象；
-                # 不支持就 fallback 到全量 +refs/tags/*:refs/crawler/tag-candidates/* 
+                # 不支持就 fallback 到全量 +refs/tags/*:refs/crawler/tag-candidates/*
                 # 后续操作都从这个前缀读 tag，不污染仓库真实的 refs/tags/
                 metadata_fetch_command = [
                     'git', '-C', str(clone_dir), 'fetch',
