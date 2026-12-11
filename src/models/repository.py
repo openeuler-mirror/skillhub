@@ -1,8 +1,9 @@
+import builtins
 import logging
 import re
 import uuid
 from datetime import datetime, timedelta, timezone
-from typing import Any, List
+from typing import Any
 
 from sqlalchemy import and_, case, delete, desc, func, or_, select, update
 from sqlalchemy.exc import InterfaceError
@@ -324,7 +325,7 @@ class SkillRepository:
     ) -> tuple[int, tuple[int, ...], int, str, datetime, datetime]:
         version = (skill.version or "").strip()
         if version.lower() == "latest":
-            return (2, tuple(), 0, "", skill.updated_at, skill.created_at)
+            return (2, (), 0, "", skill.updated_at, skill.created_at)
         match = re.fullmatch(
             r"v?(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:-([0-9A-Za-z.-]+))?",
             version,
@@ -344,7 +345,7 @@ class SkillRepository:
                 skill.updated_at,
                 skill.created_at,
             )
-        return (0, tuple(), 0, "", skill.updated_at, skill.created_at)
+        return (0, (), 0, "", skill.updated_at, skill.created_at)
 
     def _dedupe_skills(self, skills: list[Skill | SkillVersion]) -> list[Skill | SkillVersion]:
         grouped: dict[str, Skill | SkillVersion] = {}
@@ -1032,7 +1033,7 @@ class SkillRepository:
         limit: int = 20,
         sort_by: str = "download_count",
         keyword: str | None = None,
-    ) -> tuple[List[Skill], int, int, str | None, int]:
+    ) -> tuple[builtins.list[Skill], int, int, str | None, int]:
         """查询 contributor（source + author）下的全部可见 skills 及聚合统计。
 
         Returns:
@@ -1100,7 +1101,7 @@ class SkillRepository:
         await self.session.flush()
         return await self.get_by_skill_id(skill_id)
 
-    async def delete_skill_related_records(self, skill_ids: List[uuid.UUID]) -> int:
+    async def delete_skill_related_records(self, skill_ids: builtins.list[uuid.UUID]) -> int:
         """清理与 skill 软关联的 security_audits 和 download_history 记录。
 
         这两张表通过 resource_type='skill' + resource_id=skill.id 关联，
@@ -1376,7 +1377,7 @@ class SkillRepository:
         )
         await self.session.flush()
 
-    async def update_embedding(self, skill_id: str, embedding: List[float]) -> None:
+    async def update_embedding(self, skill_id: str, embedding: builtins.list[float]) -> None:
         existing = await self.get_by_skill_id(skill_id)
         if existing is None:
             return
@@ -1389,7 +1390,7 @@ class SkillRepository:
         await self.session.commit()
 
     async def update_embeddings_batch(
-        self, embeddings: List[tuple[str, datetime, List[float]]]
+        self, embeddings: builtins.list[tuple[str, datetime, builtins.list[float]]]
     ) -> int:
         """仅在记录版本未变化时批量写入 embedding，返回更新行数。"""
         now = datetime.now(timezone.utc)
@@ -1815,7 +1816,7 @@ class AgentRepository:
 
         return agents, total or 0
 
-    async def get_versions(self, agent_id: uuid.UUID) -> List[AgentVersion]:
+    async def get_versions(self, agent_id: uuid.UUID) -> builtins.list[AgentVersion]:
         result = await self.session.execute(
             select(AgentVersion)
             .where(AgentVersion.agent_id == agent_id)

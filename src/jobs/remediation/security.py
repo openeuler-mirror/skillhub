@@ -37,8 +37,8 @@ from src.core.database import AsyncSessionLocal
 from src.models.repository import SecurityAuditRepository
 from src.security.audit_trigger import trigger_existing_skill_audit
 from src.security.detector import SecurityDetector
-from src.utils.git_operations import GitOperations
 from src.skills.skill_id import resolve_relative_skill_path
+from src.utils.git_operations import GitOperations
 
 logger = logging.getLogger(__name__)
 LOG_PREFIX = "[Remediation][Security]"

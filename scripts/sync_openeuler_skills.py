@@ -36,10 +36,10 @@ import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from src.core.config import get_settings
+from src.skills.openeuler_sig import repo_name_from_openeuler_repo_slug
 from src.skills.skill_parser import is_incomplete_skill_metadata
 from src.utils.git_operations import GitOperations
-from src.skills.openeuler_sig import repo_name_from_openeuler_repo_slug
-from src.core.config import get_settings
 
 _logger = logging.getLogger('sync_openeuler_skills')
 
@@ -547,7 +547,7 @@ async def main() -> int:
 
     add_by_sig, remove_by_sig = plan_sig_changes(url_to_sig, desired, no_skill_urls)
 
-    sig_meta = {name: info for name, info in sig_repos}
+    sig_meta = dict(sig_repos)
     changed_sigs = 0
     changed_sig_names = sorted(set(add_by_sig) | set(remove_by_sig))
     for sig_name in changed_sig_names:

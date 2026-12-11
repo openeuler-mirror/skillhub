@@ -17,10 +17,14 @@ from typing import TYPE_CHECKING, Any
 
 from src.ai.category_classifier import LLMCategoryClassifier
 from src.ai.llm import LLM_SLOTS
-from src.utils.git_operations import GitOperations
 from src.core.categories import CANONICAL_CATEGORIES
+from src.models.orm import Skill, SkillVersion
+from src.models.repository import SkillRepository
 from src.security.audit_trigger import trigger_existing_skill_audit
 from src.security.detector import SecurityDetector, SecurityReport
+from src.skills.license.gate_engine import normalize_expression
+from src.skills.license.runtime import verdict_to_flag, verdict_to_license
+from src.skills.skill_id import build_skill_id, extract_owner_repo
 from src.skills.skill_parser import (
     as_optional_str,
     as_optional_str_list,
@@ -32,13 +36,8 @@ from src.skills.skill_parser import (
     is_incomplete_skill_metadata,
     is_low_value_skill_content,
 )
-from src.models.orm import Skill, SkillVersion
-from src.models.repository import SkillRepository
 from src.skills.skill_readiness import is_skill_complete
-
-from src.skills.skill_id import build_skill_id, extract_owner_repo
-from src.skills.license.gate_engine import normalize_expression
-from src.skills.license.runtime import verdict_to_flag, verdict_to_license
+from src.utils.git_operations import GitOperations
 
 if TYPE_CHECKING:
     from src.models.orm import SkillRepoModel
@@ -631,12 +630,12 @@ class SkillScanner:
             common['is_soft_deleted'] = False
         model_class = Skill if return_skill_model else SkillVersion
         record = model_class(**common)
-        setattr(record, '_security_audit_triggered', security.audit_triggered)
-        setattr(record, '_security_audit_attempted', security.audit_attempted)
+        record._security_audit_triggered = security.audit_triggered
+        record._security_audit_attempted = security.audit_attempted
         # 标记本轮是否真正得到确定结论：Repository 更新既有行时据此决定
         # 是否覆盖 license/license_compliant。未检查时保留数据库原值，
         # 防止基础设施问题清空历史结论。
-        setattr(record, '_license_checked', license_checked)
+        record._license_checked = license_checked
         assemble_elapsed = time.perf_counter() - assemble_started_at
         total_elapsed = time.perf_counter() - scan_started_at
         accounted_elapsed = (

@@ -1,14 +1,13 @@
+import re
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
-import re
-
-from sqlalchemy import case, desc, func, literal_column, select, text, or_
-from sqlalchemy.ext.asyncio import AsyncSession
 from typing import Any
+
+from sqlalchemy import case, desc, func, literal_column, or_, select, text
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.core.categories import category_label
 from src.models.orm import DownloadHistory, Skill
-
 
 # Hybrid search ranks a stable, bounded candidate pool so total and pagination
 # do not change as the caller moves between pages.
@@ -118,7 +117,7 @@ class SearchService:
         if version.lower() == "latest":
             return (
                 2,
-                tuple(),
+                (),
                 0,
                 "",
                 str(item.get("updated_at") or ""),
@@ -145,7 +144,7 @@ class SearchService:
             )
         return (
             0,
-            tuple(),
+            (),
             0,
             "",
             str(item.get("updated_at") or ""),

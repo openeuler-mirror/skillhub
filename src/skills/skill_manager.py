@@ -11,27 +11,10 @@ from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import update
 
-from src.skills.config import (
-    CATALOG_PLATFORMS,
-    count_malformed_catalog_files,
-    load_contributor_profiles,
-)
 from src.ai.category_classifier import (
     CategoryClassificationError,
     LLMCategoryClassifier,
 )
-from src.utils.git_operations import GitOperations
-from src.skills.openeuler_sig import build_openeuler_repo_sig_mapping
-from src.skills.skill_parser import (
-    as_optional_str,
-    derive_skill_source,
-    normalize_clone_url_for_git,
-    normalize_git_clone_url,
-)
-from src.skills.skill_scanner import SkillScanner
-from src.skills.schemas import SkillRepositoryRequest
-from src.skills.skill_id import build_skill_id, extract_owner_repo
-from src.skills.license.runtime import build_checker
 from src.core.config import get_settings
 from src.models.orm import Skill, SkillVersion
 from src.models.repository import (
@@ -41,6 +24,23 @@ from src.models.repository import (
     SkillRepository,
 )
 from src.security.detector import SecurityDetector
+from src.skills.config import (
+    CATALOG_PLATFORMS,
+    count_malformed_catalog_files,
+    load_contributor_profiles,
+)
+from src.skills.license.runtime import build_checker
+from src.skills.openeuler_sig import build_openeuler_repo_sig_mapping
+from src.skills.schemas import SkillRepositoryRequest
+from src.skills.skill_id import build_skill_id, extract_owner_repo
+from src.skills.skill_parser import (
+    as_optional_str,
+    derive_skill_source,
+    normalize_clone_url_for_git,
+    normalize_git_clone_url,
+)
+from src.skills.skill_scanner import SkillScanner
+from src.utils.git_operations import GitOperations
 
 if TYPE_CHECKING:
     from src.models.orm import SkillRepoModel
@@ -264,7 +264,7 @@ class SkillManager:
             )
             repository = await self.skill_repo_repository.get_skill_repository_by_repo_name(repo_name)
             if repository is not None:
-                setattr(repository, "_removed_existing", True)
+                repository._removed_existing = True
                 # 由于 skills / skill_versions 表对 skill_repos 有 ondelete="CASCADE" 外键（ orm.py ），
                 # 删 repository 时其下所有 skill 记录会 级联删除
                 await self.skill_repo_repository.delete_skill_repository(repository.id)
@@ -295,7 +295,7 @@ class SkillManager:
             if await asyncio.to_thread(
                 self._is_commit_unchanged, repository, clone_dir,
             ):
-                setattr(repository, "_unchanged", True)
+                repository._unchanged = True
                 return repository
 
         # Cache values needed by the error path before any commit/rollback can
@@ -334,7 +334,7 @@ class SkillManager:
             raise ValueError(
                 f'Failed to discover skills from skill repo {repository_id_value}: {error_summary}'
             ) from exc
-        setattr(refreshed, "_created_new", created_new)
+        refreshed._created_new = created_new
         return refreshed
 
     # ── Internal: discovery orchestration ──────────────────────────

@@ -15,21 +15,19 @@ from typing import Any
 if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from src.skills.config import sync_openEuler_skills_repo
 from src.ai.category_classifier import CategoryClassificationError
-from src.skills.popularity import (
-    PopularityCollector,
-    allocate_skill_downloads,
-    estimate_repo_downloads,
-)
-from src.skills.skill_manager import SkillManager
-from src.skills.schemas import SkillRepositoryRequest
 from src.core.config import get_settings
 from src.core.database import get_db_context
+from src.models.repository import (
+    ContributorRepository,
+    SkillRepoRepository,
+    SkillRepository,
+)
+from src.skills.config import sync_openEuler_skills_repo
 from src.skills.discover_requests import (
     PLATFORM_CHOICES,
-    build_requests_from_skill_yaml,
     build_configured_discover_requests,
+    build_requests_from_skill_yaml,
 )
 from src.skills.discover_result import (
     build_discover_result_document,
@@ -37,11 +35,13 @@ from src.skills.discover_result import (
     collect_skill_stats,
     save_discover_result_file,
 )
-from src.models.repository import (
-    ContributorRepository,
-    SkillRepoRepository,
-    SkillRepository,
+from src.skills.popularity import (
+    PopularityCollector,
+    allocate_skill_downloads,
+    estimate_repo_downloads,
 )
+from src.skills.schemas import SkillRepositoryRequest
+from src.skills.skill_manager import SkillManager
 
 settings = get_settings()
 
@@ -278,7 +278,7 @@ def _print_repository_table(repositories: list[Any]) -> None:
     print(f"Statuses: {summary}")
 
 
-async def _run_query(manager: "SkillManager", args: argparse.Namespace) -> int:
+async def _run_query(manager: SkillManager, args: argparse.Namespace) -> int:
     if args.id:
         repository = await manager.get_repository_by_id(args.id)
         logger.info("%s", _format_skill_repo(repository))
@@ -290,7 +290,7 @@ async def _run_query(manager: "SkillManager", args: argparse.Namespace) -> int:
 
 
 async def _discover_repositories_from_requests(
-    manager: "SkillManager",
+    manager: SkillManager,
     requests: list[SkillRepositoryRequest],
     *,
     source_label: str = "",
@@ -470,7 +470,7 @@ async def _collect_skill_stats_safe() -> dict[str, Any] | None:
 
 
 async def _run_discover(
-    manager: "SkillManager",
+    manager: SkillManager,
     args: argparse.Namespace,
 ) -> int:
     """执行一轮 discover：扫描 → 采集统计 → 落结果 JSON。
@@ -496,7 +496,7 @@ async def _run_discover(
 
 
 async def _run_discover_single_skill_yaml(
-    manager: "SkillManager",
+    manager: SkillManager,
     args: argparse.Namespace,
 ) -> tuple[int, dict[str, Any]]:
     """--url 单文件模式：只扫描指定 skill.yaml 登记的 skill_repos / skills[]。"""
@@ -510,7 +510,7 @@ async def _run_discover_single_skill_yaml(
 
 
 async def _run_discover_from_config(
-    manager: "SkillManager",
+    manager: SkillManager,
     args: argparse.Namespace,
 ) -> tuple[int, dict[str, Any]]:
     # 统一解析 catalog 路径（未指定 --repository-path 时自动同步一次），
@@ -532,7 +532,7 @@ async def _run_discover_from_config(
     )
 
 
-async def _run_delete(manager: "SkillManager", args: argparse.Namespace) -> int:
+async def _run_delete(manager: SkillManager, args: argparse.Namespace) -> int:
     if not args.id:
         raise _build_cli_error(
             "delete",
@@ -557,7 +557,7 @@ POPULARITY_RESULT_COLUMNS = [
 
 
 async def _run_popularity(
-    manager: "SkillManager",
+    manager: SkillManager,
     args: argparse.Namespace,
 ) -> int:
     """Collect popularity (stars/forks/watchers) for configured repos.

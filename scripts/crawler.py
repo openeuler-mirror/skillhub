@@ -11,12 +11,10 @@ Skill Crawler - Scrapes skills from clawhub and converts them to database-ready 
 import asyncio
 import json
 import re
-import zipfile
 from dataclasses import dataclass, field
-from datetime import datetime
 from enum import Enum
-from pathlib import Path
-from typing import Any, Optional, List, Tuple, Dict
+from typing import Any
+
 import httpx
 import yaml
 
@@ -35,15 +33,15 @@ class SkillManifest:
     name: str
     source: SkillSource
     source_url: str  # GitHub源仓库URL
-    raw_skill_md_url: Optional[str] = None  # 原始SKILL.md URL
-    description: Optional[str] = None
-    category: Optional[str] = None
-    tags: List[str] = field(default_factory=list)
-    author: Optional[str] = None
-    version: Optional[str] = None
+    raw_skill_md_url: str | None = None  # 原始SKILL.md URL
+    description: str | None = None
+    category: str | None = None
+    tags: list[str] = field(default_factory=list)
+    author: str | None = None
+    version: str | None = None
 
 
-async def fetch_url(url: str, timeout: float = 30.0) -> Optional[str]:
+async def fetch_url(url: str, timeout: float = 30.0) -> str | None:
     """异步获取URL内容"""
     try:
         async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
@@ -55,7 +53,7 @@ async def fetch_url(url: str, timeout: float = 30.0) -> Optional[str]:
     return None
 
 
-async def extract_raw_url_from_clawhub_page(content: str) -> Tuple[Optional[str], Optional[str]]:
+async def extract_raw_url_from_clawhub_page(content: str) -> tuple[str | None, str | None]:
     """从clawhub页面提取源仓库URL和原始SKILL.md URL"""
     raw_url_match = re.search(r'"rawSkillMdUrl"\s*:\s*"([^"]+)"', content)
     github_url_match = re.search(r'"githubUrl"\s*:\s*"([^"]+)"', content)
@@ -66,11 +64,11 @@ async def extract_raw_url_from_clawhub_page(content: str) -> Tuple[Optional[str]
     return raw_url, github_url
 
 
-async def crawl_manifests_from_awesome() -> List[SkillManifest]:
+async def crawl_manifests_from_awesome() -> list[SkillManifest]:
     """从 awesome-openclaw-skills 获取skill列表"""
     manifests = []
 
-    CATEGORIES = [
+    categories = [
         "ai-and-llms", "apple-apps-and-services", "browser-automation",
         "calendar-scheduling", "clawdbot-tools", "cli-utilities",
         "coding-agents-and-ides", "communication", "data-analytics",
@@ -83,11 +81,11 @@ async def crawl_manifests_from_awesome() -> List[SkillManifest]:
         "web-frontend-development"
     ]
 
-    BASE_URL = "https://raw.githubusercontent.com/VoltAgent/awesome-openclaw-skills/main/categories"
+    base_url = "https://raw.githubusercontent.com/VoltAgent/awesome-openclaw-skills/main/categories"
 
-    for category in CATEGORIES:
+    for category in categories:
         print(f"Crawling category: {category}")
-        content = await fetch_url(f"{BASE_URL}/{category}.md")
+        content = await fetch_url(f"{base_url}/{category}.md")
         if not content:
             continue
 
@@ -134,7 +132,7 @@ async def crawl_manifests_from_awesome() -> List[SkillManifest]:
     return manifests
 
 
-async def fetch_skill_detail_from_clawhub(skill_slug: str) -> Tuple[Optional[str], Optional[str]]:
+async def fetch_skill_detail_from_clawhub(skill_slug: str) -> tuple[str | None, str | None]:
     """从clawhub页面获取源仓库URL和原始SKILL.md URL"""
     url = f"https://clawskills.sh/skills/{skill_slug}"
     content = await fetch_url(url)
@@ -143,7 +141,7 @@ async def fetch_skill_detail_from_clawhub(skill_slug: str) -> Tuple[Optional[str
     return await extract_raw_url_from_clawhub_page(content)
 
 
-async def extract_skill_content(manifest: SkillManifest) -> Optional[Dict[str, Any]]:
+async def extract_skill_content(manifest: SkillManifest) -> dict[str, Any] | None:
     """从源仓库提取SKILL.md内容，如果无法获取则使用manifest数据"""
     content = None
     if manifest.raw_skill_md_url:
@@ -173,7 +171,7 @@ async def extract_skill_content(manifest: SkillManifest) -> Optional[Dict[str, A
     description = manifest.description
     category = manifest.category
     tags = manifest.tags
-    platforms: List[str] = []
+    platforms: list[str] = []
     version = manifest.version
 
     if content:
@@ -205,7 +203,7 @@ async def extract_skill_content(manifest: SkillManifest) -> Optional[Dict[str, A
     }
 
 
-def parse_frontmatter(content: str) -> Dict[str, Any]:
+def parse_frontmatter(content: str) -> dict[str, Any]:
     """解析SKILL.md的frontmatter"""
     match = re.match(r"^---\n(.*?)\n---", content, re.DOTALL)
     if not match:
@@ -234,7 +232,7 @@ def extract_description(content: str) -> str:
     return " ".join(description)[:500]
 
 
-def detect_platforms(content: str) -> List[str]:
+def detect_platforms(content: str) -> list[str]:
     """检测skill支持的平台"""
     platforms = []
     lower_content = content.lower()
@@ -249,9 +247,9 @@ def detect_platforms(content: str) -> List[str]:
     return platforms
 
 
-async def crawl_and_extract(manifests: List[SkillManifest], max_concurrent: int = 5) -> List[Dict[str, Any]]:
+async def crawl_and_extract(manifests: list[SkillManifest], max_concurrent: int = 5) -> list[dict[str, Any]]:
     """并发爬取skill内容"""
-    results: List[Dict[str, Any]] = []
+    results: list[dict[str, Any]] = []
     semaphore = asyncio.Semaphore(max_concurrent)
 
     async def process(manifest: SkillManifest):
@@ -262,13 +260,13 @@ async def crawl_and_extract(manifests: List[SkillManifest], max_concurrent: int 
                 results.append(content)
                 print(f"  -> OK: {manifest.name}")
             else:
-                print(f"  -> FAILED")
+                print("  -> FAILED")
 
     await asyncio.gather(*[process(m) for m in manifests], return_exceptions=True)
     return results
 
 
-async def import_skills_to_api(skills: List[Dict[str, Any]], api_base: str = "http://localhost:8080/api/v1") -> int:
+async def import_skills_to_api(skills: list[dict[str, Any]], api_base: str = "http://localhost:8080/api/v1") -> int:
     """Import skills to the API"""
     success = 0
     async with httpx.AsyncClient(timeout=30.0) as client:
@@ -305,7 +303,7 @@ async def main():
     print(f"\nSuccessfully extracted {len(contents)} skills")
 
     if args.do_import:
-        print(f"\nImporting to database...")
+        print("\nImporting to database...")
         imported = await import_skills_to_api(contents, args.api)
         print(f"Imported {imported} skills")
     else:

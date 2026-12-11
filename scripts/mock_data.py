@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-import uuid
 import random
+import uuid
 from datetime import datetime, timezone
 
 CATEGORIES = [
@@ -224,7 +224,7 @@ AUTHORS = [
 
 def generate_skills(count=20):
     skills = []
-    for i in range(count):
+    for _i in range(count):
         template = random.choice(SKILL_TEMPLATES)
         author = random.choice(AUTHORS)
         version = f"v{random.randint(1,3)}.{random.randint(0,9)}.{random.randint(0,20)}"

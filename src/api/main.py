@@ -9,8 +9,8 @@ from fastapi.middleware.cors import CORSMiddleware
 from slowapi import _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
 
-from src.api.routes import admin, agents, health, index, skills
 from src.api.middleware import install_response_wrapper
+from src.api.routes import admin, agents, health, index, skills
 from src.core.config import get_settings
 from src.core.logging import log_localtime
 from src.core.rate_limit import limiter

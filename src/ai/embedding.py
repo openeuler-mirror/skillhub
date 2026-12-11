@@ -1,12 +1,12 @@
-from abc import ABC, abstractmethod
-from collections import OrderedDict
 import re
 import time
+from abc import ABC, abstractmethod
+from collections import OrderedDict
 from typing import Any
 
 import httpx
-from src.core.config import get_settings
 
+from src.core.config import get_settings
 
 # BGE v1.5 的 query-side instruction，文档向量不添加该前缀。
 # 按查询语言选择指令：中文查询用中文指令，其余（主要为英文）用英文指令。

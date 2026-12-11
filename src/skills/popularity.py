@@ -23,9 +23,9 @@ from urllib.parse import urlparse
 
 import httpx
 
-from src.skills.skill_parser import derive_skill_source
-from src.skills.skill_id import extract_owner_repo
 from src.core.config import get_settings
+from src.skills.skill_id import extract_owner_repo
+from src.skills.skill_parser import derive_skill_source
 
 _logger = logging.getLogger(__name__)
 settings = get_settings()
@@ -384,7 +384,7 @@ class PopularityCollector:
             source, _ = derive_skill_source(repo_url)
             return source
         except ValueError:
-            raise PopularityError(f"Cannot determine source for URL: {repo_url}")
+            raise PopularityError(f"Cannot determine source for URL: {repo_url}") from None
 
     async def collect(
         self,

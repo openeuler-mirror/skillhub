@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-import uuid
 import random
+import uuid
 
 SKILL_TEMPLATES = [
     {
@@ -50,7 +50,7 @@ SKILL_TEMPLATES = [
 AUTHORS = ["arminnaimi", "claude", "openai", "volta", "techcorp"]
 
 sql_parts = []
-for i in range(20):
+for _i in range(20):
     template = random.choice(SKILL_TEMPLATES)
     author = random.choice(AUTHORS)
     version = f"v{random.randint(1,3)}.{random.randint(0,9)}.{random.randint(0,20)}"

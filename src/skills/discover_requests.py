@@ -13,13 +13,13 @@ from typing import Any
 
 from src.skills.config import (
     CATALOG_PLATFORMS,
-    load_catalog_skill_url_entries,
+    OPENEULER_SKILLS_URL,
     load_catalog_local_skill_entries,
-    load_local_skill_entries_from_entry,
+    load_catalog_skill_url_entries,
     load_crawler_config,
+    load_local_skill_entries_from_entry,
     load_single_catalog_entry,
     sync_openEuler_skills_repo,
-    OPENEULER_SKILLS_URL,
 )
 from src.skills.schemas import SkillRepositoryRequest
 from src.skills.skill_parser import normalize_git_clone_url, parse_skill_md_url

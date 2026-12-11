@@ -476,7 +476,7 @@ async def audit_by_url_report(
     # filename*=UTF-8''<percent-encoded> 携带，ASCII 名做兼容兜底。
     safe_name = re.sub(r'["\r\n]', "", filename or "").strip()
     if not safe_name:
-        disposition = 'attachment; filename="report-{}.md"'.format(build_number)
+        disposition = f'attachment; filename="report-{build_number}.md"'
     else:
         try:
             safe_name.encode("latin-1")
@@ -487,7 +487,7 @@ async def audit_by_url_report(
                 )
             )
         else:
-            disposition = 'attachment; filename="{}"'.format(safe_name)
+            disposition = f'attachment; filename="{safe_name}"'
     return Response(
         content=md,
         media_type="text/markdown",

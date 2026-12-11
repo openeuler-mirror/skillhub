@@ -12,7 +12,6 @@ import random
 import uuid
 from collections import OrderedDict
 from datetime import datetime, timedelta
-from pathlib import Path
 
 import psycopg2
 from psycopg2.extras import execute_values
@@ -356,7 +355,7 @@ def generate_skills(count: int) -> list:
 
         num_versions = random.choices([1, 2, 3], weights=[40, 35, 25])[0]
         versions = []
-        for v_idx in range(num_versions):
+        for _v_idx in range(num_versions):
             major = random.randint(1, 5)
             minor = random.randint(0, 20)
             patch = random.randint(0, 50)
@@ -510,7 +509,6 @@ def insert_skills(conn, skills):
     skills_for_audit = cursor.fetchall()
 
     audits = []
-    risk_levels = ["low", "medium", "high", "critical"]
     risk_signals_pool = [
         {"id": "sig1", "name": "Outdated dependencies", "description": "Package has known vulnerabilities", "severity": "High", "data": {}},
         {"id": "sig2", "name": "Weak crypto", "description": "Uses deprecated cryptographic algorithms", "severity": "Medium", "data": {}},
@@ -522,7 +520,7 @@ def insert_skills(conn, skills):
         {"id": "sig8", "name": "API key exposure", "description": "API key logged in plaintext", "severity": "Critical", "data": {}},
     ]
 
-    for skill_id, skill_skill_id, risk_score in skills_for_audit:
+    for skill_id, _skill_skill_id, risk_score in skills_for_audit:
         risk_level = "low" if risk_score <= 20 else "medium" if risk_score <= 50 else "high" if risk_score <= 80 else "critical"
         num_signals = random.randint(0, 3)
         signals = random.sample(risk_signals_pool, min(num_signals, len(risk_signals_pool)))
