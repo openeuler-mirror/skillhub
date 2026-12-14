@@ -35,11 +35,15 @@ def derive_skill_path(
         owner_repo = extract_owner_repo(repo_url or source_url)
     except ValueError:
         return ""
+    # Canonical skill IDs use ``{source}:{owner}/{repo}/{skill}``; the legacy
+    # route-side derivation used ``{source}/{owner}/{repo}/{skill}``. Accept
+    # both so the fallback works for records created by ``build_skill_id``.
+    normalized_skill_id = (skill_id or "").strip().replace(":", "/", 1)
     prefix = f"{(source or '').strip().lower()}/{owner_repo}"
-    if skill_id == prefix:
+    if normalized_skill_id == prefix:
         return ""
-    if skill_id and skill_id.startswith(prefix + "/"):
-        skill_path = skill_id.removeprefix(prefix + "/").strip("/")
+    if normalized_skill_id.startswith(prefix + "/"):
+        skill_path = normalized_skill_id.removeprefix(prefix + "/").strip("/")
         repository_name = owner_repo.rsplit("/", 1)[-1]
         if not skill_path or skill_path == repository_name:
             return ""
