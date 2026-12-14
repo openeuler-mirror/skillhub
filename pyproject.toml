@@ -80,6 +80,30 @@ warn_unused_ignores = true
 asyncio_mode = "auto"
 testpaths = ["tests"]
 pythonpath = ["."]
+# 覆盖率默认开启：每次 pytest 都输出缺失行，未达标时整体失败（门禁）
+addopts = [
+    "--cov=src",
+    "--cov=skillcrawler",
+    "--cov-branch",
+    "--cov-report=term-missing",
+]
 markers = [
     "integration: slow tests that require real external services (Jenkins, etc.)",
+]
+
+[tool.coverage.run]
+branch = true
+source = ["src", "skillcrawler"]
+
+[tool.coverage.report]
+# 当前基线（开启 branch）：TOTAL 67%（仅统计行覆盖时为 71%）。
+# 门禁取略低于基线的值，避免用例波动导致流水线无意义失败；补测后应逐步上调。
+fail_under = 65
+show_missing = true
+skip_covered = false
+exclude_lines = [
+    "pragma: no cover",
+    "if TYPE_CHECKING:",
+    "if __name__ == .__main__.:",
+    "raise NotImplementedError",
 ]
