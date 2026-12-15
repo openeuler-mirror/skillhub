@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import shutil
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -356,6 +357,43 @@ class SkillManager:
         # 本轮 discover 第一次扫描仓库前构建/复用 license checker；不可用时
         # 返回 None，SkillScanner 自动跳过增量判定（字段留空，等待下一轮扫描回填）。
         self._scanner.license_checker = await self._ensure_license_checker()
+
+        async def flush_batch(
+            batch_latest: list[Skill], batch_versions: list[SkillVersion],
+        ) -> None:
+            # 单库分块增量落库：每扫满一批就 commit，end_time 取消时已扫部分已持久化，
+            # 下一轮可借助 category/security 缓存续扫，而不是从头重扫。
+            # SecurityAudit 行必须与 skill 同批落库：collector 只认 security_audits
+            # 表里的 build_number，若只提交 skill 而审计行留到整库收尾，取消后这些
+            # Jenkins 构建将永远无人收集（risk_score 无法回填），下一轮还会对同一
+            # skill 重复触发新构建。
+            await self.skill_repository.store_skills_and_versions(
+                repo.id,
+                batch_latest,
+                batch_versions,
+                commit=False,
+                skip_removal=True,
+            )
+            await self._store_to_security_audits(batch_latest, batch_versions)
+            await self.skill_repository.session.commit()
+            # 审计行已随本批提交：清掉记录上的触发标记，避免整库收尾时
+            # _store_to_security_audits 对已落库（可能已被 collector 收集）的
+            # 审计行重复 upsert、重置 skillspector_collected。收尾只处理最后一批
+            # 未flush的尾巴记录。
+            for record in (*batch_latest, *batch_versions):
+                record._security_audit_triggered = False
+                record._security_audit_attempted = False
+
+        async def flush_latest_batch(
+            batch_latest: list[Skill], batch_versions: list[SkillVersion],
+        ) -> None:
+            await flush_batch(batch_latest, batch_versions)
+
+        async def flush_tagged_batch(batch_tagged: list[SkillVersion]) -> None:
+            # tag 版本同样分块增量落库（latest 为空，只 upsert 版本行）。
+            await flush_batch([], batch_tagged)
+
+        batch_size = get_settings().worker.discover.skill_batch_size
         latest_skills, tagged_skills, repository_commit_id, all_tags = await self._discover_skills(
             repo,
             clone_dir=clone_dir,
@@ -364,6 +402,9 @@ class SkillManager:
             skill_path_filter=skill_path_filter,
             skill_authors=skill_authors,
             skill_platforms=skill_platforms,
+            on_latest_skill_batch=flush_latest_batch,
+            on_tagged_skill_batch=flush_tagged_batch,
+            skill_batch_size=batch_size,
         )
         # enterprise/personal 仓库 author 未显式传入（community 走 sig_name）时，
         # 用扫描结果里 URL 推导的 author 兜底，保证 skill_repos.author 与
@@ -659,6 +700,9 @@ class SkillManager:
         skill_path_filter: set[str] | None = None,
         skill_authors: dict[str, str] | None = None,
         skill_platforms: dict[str, str] | None = None,
+        on_latest_skill_batch: Callable[[list[Skill], list[SkillVersion]], Awaitable[None]] | None = None,
+        on_tagged_skill_batch: Callable[[list[SkillVersion]], Awaitable[None]] | None = None,
+        skill_batch_size: int = 25,
     ) -> tuple[list[Skill], list[SkillVersion], str | None]:
         clone_url = normalize_clone_url_for_git(repo.url)
         repository_git_metadata = await asyncio.to_thread(
@@ -695,6 +739,9 @@ class SkillManager:
             skill_path_filter=skill_path_filter,
             skill_authors=skill_authors,
             skill_platforms=skill_platforms,
+            on_latest_skill_batch=on_latest_skill_batch,
+            on_tagged_skill_batch=on_tagged_skill_batch,
+            skill_batch_size=skill_batch_size,
         )
         return latest_skills, tagged_skills, repository_commit_id, all_tags
 

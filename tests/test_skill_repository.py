@@ -1866,6 +1866,97 @@ repositories:
         )
         assert result is updated_repo
 
+    async def test_discover_batch_flush_persists_audits_and_clears_flags(self, tmp_path):
+        """增量落库：每批 skill 与其 SecurityAudit 行同事务提交，并清掉触发标记，
+        使整库收尾的 _store_to_security_audits 只处理未 flush 的尾巴，
+        避免对已落库审计行重复 upsert / 重置 collected。"""
+
+        skill_repository = MagicMock()
+        skill_repository.store_skills_and_versions = AsyncMock()
+        skill_repository.session = MagicMock()
+        skill_repository.session.commit = AsyncMock()
+        repo_repository = MagicMock()
+        updated_repo = SimpleNamespace(id=uuid.uuid4())
+        repo_repository.update_skill_repository = AsyncMock(return_value=updated_repo)
+        manager = SkillManager(skill_repository, repo_repository)
+        repo = SimpleNamespace(
+            id=updated_repo.id,
+            platform=None,
+            repo_name="github.com_acme_skills",
+        )
+
+        batch_skill = SimpleNamespace(
+            id=uuid.uuid4(),
+            skill_id="github:acme/skills/a",
+            author="acme",
+            is_complete=True,
+            is_soft_deleted=False,
+            _security_audit_triggered=True,
+            _security_audit_attempted=True,
+        )
+        batch_version = SimpleNamespace(
+            id=uuid.uuid4(),
+            skill_id="github:acme/skills/a",
+            version="1.0.0",
+            _security_audit_triggered=True,
+            _security_audit_attempted=False,
+        )
+        tagged_version = SimpleNamespace(
+            id=uuid.uuid4(),
+            skill_id="github:acme/skills/a",
+            version="2.0.0",
+            _security_audit_triggered=True,
+            _security_audit_attempted=False,
+        )
+
+        async def fake_discover_skills(
+            self,
+            repo,
+            *,
+            clone_dir,
+            author,
+            skill_paths=None,
+            skill_path_filter=None,
+            skill_authors=None,
+            skill_platforms=None,
+            on_latest_skill_batch=None,
+            on_tagged_skill_batch=None,
+            skill_batch_size=25,
+        ):
+            await on_latest_skill_batch([batch_skill], [batch_version])
+            await on_tagged_skill_batch([tagged_version])
+            return [batch_skill], [batch_version, tagged_version], "c" * 40, []
+
+        audits_mock = AsyncMock()
+        with (
+            patch.object(SkillManager, "_discover_skills", fake_discover_skills),
+            patch.object(SkillManager, "_store_to_security_audits", audits_mock),
+        ):
+            await manager._discover_and_store_skills(
+                repo,
+                clone_dir=tmp_path,
+                repo_name="github.com_acme_skills",
+            )
+
+        # 2 次分批 flush + 1 次收尾，共 3 次 store；分批均为 commit=False + skip_removal
+        assert skill_repository.store_skills_and_versions.await_count == 3
+        batch_calls = skill_repository.store_skills_and_versions.await_args_list[:2]
+        for call in batch_calls:
+            assert call.kwargs["commit"] is False
+            assert call.kwargs["skip_removal"] is True
+        final_call = skill_repository.store_skills_and_versions.await_args_list[2]
+        assert final_call.kwargs.get("skip_removal", False) is False
+
+        # 每批都落审计行（2 批 + 收尾 1 次）
+        assert audits_mock.await_count == 3
+        # 分批提交后清掉触发标记
+        assert batch_skill._security_audit_triggered is False
+        assert batch_skill._security_audit_attempted is False
+        assert batch_version._security_audit_triggered is False
+        assert tagged_version._security_audit_triggered is False
+        # 每批一次 commit（收尾的 commit 由 update_skill_repository 承担）
+        assert skill_repository.session.commit.await_count == 2
+
     async def test_discover_store_upserts_contributor_with_catalog_profile(self, tmp_path):
         """enterprise/personal 仓库 author 未显式传入时用扫描结果兜底，
         且 upsert contributors 时注入 catalog 的 name/description/git_profile。"""

@@ -658,8 +658,9 @@ class SkillRepository:
         *,
         commit: bool = True,
         all_tags: list[str] | None = None,
+        skip_removal: bool = False,
     ) -> tuple[list[Skill], list[SkillVersion]]:
-        """Sync skills/versions for one repository, retrying once on a dead connection.
+        """Sync skills/versions for one repository, retrying once on a dead connection。
 
         兜底加固：长扫描期间连接可能被服务端断开（原因见 ``load_scan_records``
         的注释），落库开头就会抛 ``InterfaceError: the underlying connection is
@@ -673,11 +674,14 @@ class SkillRepository:
         - 重放复用同一 session，保持调用方 ``commit=False`` 时的单事务语义
           （与后续 SecurityAudit / Repo 更新一次 commit）。
         - 方法体按查询结果重新 diff，重放幂等。仅重试一次，再次失败照常上抛。
+
+        ``skip_removal=True`` 时只做 upsert、不做删除 diff：用于单库分块增量
+        落库（每扫一批就提交一批），删除 diff 留到最后一批完成后统一执行。
         """
         try:
             return await self._store_skills_and_versions_once(
                 skill_repo_id, latest_skills, tagged_skills, commit=commit,
-                all_tags=all_tags,
+                all_tags=all_tags, skip_removal=skip_removal,
             )
         except InterfaceError as exc:
             logger.warning(
@@ -693,7 +697,7 @@ class SkillRepository:
                 pass
             return await self._store_skills_and_versions_once(
                 skill_repo_id, latest_skills, tagged_skills, commit=commit,
-                all_tags=all_tags,
+                all_tags=all_tags, skip_removal=skip_removal,
             )
 
     async def _store_skills_and_versions_once(
@@ -704,6 +708,7 @@ class SkillRepository:
         *,
         commit: bool = True,
         all_tags: list[str] | None = None,
+        skip_removal: bool = False,
     ) -> tuple[list[Skill], list[SkillVersion]]:
         existing_result = await self.session.execute(
             select(Skill)
@@ -728,7 +733,7 @@ class SkillRepository:
         # 与 catalog 下架口径一致；重新出现时在下方循环恢复可见。只更新
         # 当前未下架的行，已下架的不重复计入。
         removed_ids = existing_ids - scanned_ids
-        if removed_ids:
+        if removed_ids and not skip_removal:
             await self.session.execute(
                 update(Skill)
                 .where(
@@ -796,7 +801,7 @@ class SkillRepository:
             else:
                 # metadata 版本：不在本次扫描即视为已删除（HEAD 始终扫描）。
                 removed_version_ids.append(existing_version.id)
-        if removed_version_ids:
+        if removed_version_ids and not skip_removal:
             await self.session.execute(
                 delete(SkillVersion).where(SkillVersion.id.in_(removed_version_ids))
             )
