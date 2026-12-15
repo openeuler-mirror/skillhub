@@ -79,7 +79,9 @@ class DiscoverScheduler(ChainedTaskRunner):
 
         每轮记录开始/结束日志与总耗时；每个仓库记录处理耗时，
         结束时汇总平均耗时与最慢的仓库，便于排查慢仓库。
-        每轮结果（含每仓明细）写入 result_dir 下的 JSON 文件。
+        每轮结果（含每仓明细）写入 result_dir 下的 JSON 文件；即使本轮被
+        worker.end_time 取消，也会在 finally 中把已扫到的部分落盘
+        （``interrupted=true``），避免取消时整轮结果丢失。
 
         扫描仓库期间复用同一个 ``SkillManager``（内含 license 增量判定 checker），
         在 ``finally`` 中统一 ``close``，确保本轮物化的临时 license 目录不会
@@ -95,6 +97,7 @@ class DiscoverScheduler(ChainedTaskRunner):
         )
         run_started = time.monotonic()
         run_started_wall = self._now()
+        total = len(requests)
 
         counters = {
             "created": 0,
@@ -106,141 +109,146 @@ class DiscoverScheduler(ChainedTaskRunner):
         }
         repo_durations: list[tuple[str, float]] = []
         repo_details: list[dict[str, Any]] = []
+        skill_stats: dict[str, Any] | None = None
+        completed = False
 
-        async with AsyncSessionLocal() as session:
-            manager = SkillManager(
-                skill_repository=SkillRepository(session),
-                skill_repo_repository=SkillRepoRepository(session),
-                contributor_repository=ContributorRepository(session),
-                catalog_path=repository_path,
-            )
-            # 先同步隐藏 catalog 中已消失的仓库，再开始扫描新增/更新。
-            # 失败仅记录日志，不阻断本轮扫描（清理属于兜底修复，非主流程）。
-            try:
-                removed_repos = await manager.hide_removed_catalog_repos(
-                    requests, platforms=self._config.platforms
+        try:
+            async with AsyncSessionLocal() as session:
+                manager = SkillManager(
+                    skill_repository=SkillRepository(session),
+                    skill_repo_repository=SkillRepoRepository(session),
+                    contributor_repository=ContributorRepository(session),
+                    catalog_path=repository_path,
                 )
-                removed_skills = await manager.hide_removed_catalog_skills(requests)
-                if removed_repos or removed_skills:
-                    logger.info(
-                        "%s synced catalog removals before scan: %d repo(s), %d skill(s) hidden",
-                        LOG_PREFIX,
-                        removed_repos,
-                        removed_skills,
+                # 先同步隐藏 catalog 中已消失的仓库，再开始扫描新增/更新。
+                # 失败仅记录日志，不阻断本轮扫描（清理属于兜底修复，非主流程）。
+                try:
+                    removed_repos = await manager.hide_removed_catalog_repos(
+                        requests, platforms=self._config.platforms
                     )
-                else:
-                    logger.info("%s no catalog repo/skill removed before scan", LOG_PREFIX)
-            except Exception:
-                logger.exception("%s catalog removal sync failed", LOG_PREFIX)
+                    removed_skills = await manager.hide_removed_catalog_skills(requests)
+                    if removed_repos or removed_skills:
+                        logger.info(
+                            "%s synced catalog removals before scan: %d repo(s), %d skill(s) hidden",
+                            LOG_PREFIX,
+                            removed_repos,
+                            removed_skills,
+                        )
+                    else:
+                        logger.info("%s no catalog repo/skill removed before scan", LOG_PREFIX)
+                except Exception:
+                    logger.exception("%s catalog removal sync failed", LOG_PREFIX)
 
-            total = len(requests)
-            logger.info(
-                "%s round started: %d repos from %s (catalog: %s)",
-                LOG_PREFIX,
-                total,
-                ", ".join(config_keys),
-                repository_path,
-            )
-            try:
-                for index, request in enumerate(requests, start=1):
-                    label = request.url or "<missing-url>"
-                    logger.info("%s [%d/%d] scanning %s", LOG_PREFIX, index, total, label)
-                    repo_started = time.monotonic()
-                    try:
-                        result = await manager.discover_configured_skill_repository(request)
-                    except Exception as exc:
+                logger.info(
+                    "%s round started: %d repos from %s (catalog: %s)",
+                    LOG_PREFIX,
+                    total,
+                    ", ".join(config_keys),
+                    repository_path,
+                )
+                try:
+                    for index, request in enumerate(requests, start=1):
+                        label = request.url or "<missing-url>"
+                        logger.info("%s [%d/%d] scanning %s", LOG_PREFIX, index, total, label)
+                        repo_started = time.monotonic()
+                        try:
+                            result = await manager.discover_configured_skill_repository(request)
+                        except Exception as exc:
+                            elapsed = time.monotonic() - repo_started
+                            repo_durations.append((label, elapsed))
+                            counters["failed"] += 1
+                            repo_details.append(
+                                {
+                                    "url": label,
+                                    "outcome": "failed",
+                                    "skill_num": 0,
+                                    "duration_seconds": round(elapsed, 3),
+                                    "error": str(exc),
+                                }
+                            )
+                            logger.exception(
+                                "%s failed for %s after %.1fs", LOG_PREFIX, label, elapsed
+                            )
+                            continue
+
                         elapsed = time.monotonic() - repo_started
                         repo_durations.append((label, elapsed))
-                        counters["failed"] += 1
+                        outcome = classify_discover_result(result)
+                        counters[outcome] += 1
                         repo_details.append(
                             {
                                 "url": label,
-                                "outcome": "failed",
-                                "skill_num": 0,
+                                "outcome": outcome,
+                                "skill_num": getattr(result, "skill_num", 0),
                                 "duration_seconds": round(elapsed, 3),
-                                "error": str(exc),
                             }
                         )
-                        logger.exception(
-                            "%s failed for %s after %.1fs", LOG_PREFIX, label, elapsed
+                        logger.info(
+                            "%s [%d/%d] %s: %s (%d skills, took %.1fs)",
+                            LOG_PREFIX,
+                            index,
+                            total,
+                            outcome,
+                            label,
+                            getattr(result, "skill_num", 0),
+                            elapsed,
                         )
-                        continue
 
-                    elapsed = time.monotonic() - repo_started
-                    repo_durations.append((label, elapsed))
-                    outcome = classify_discover_result(result)
-                    counters[outcome] += 1
-                    repo_details.append(
-                        {
-                            "url": label,
-                            "outcome": outcome,
-                            "skill_num": getattr(result, "skill_num", 0),
-                            "duration_seconds": round(elapsed, 3),
-                        }
-                    )
+                    # 扫描结束后同步 catalog 各 platform 的贡献者信息（name/description/
+                    # git_profile）：覆盖 commit 未变被跳过的仓库，以及已登记但尚未
+                    # 扫描出 skill 的组织；skill_count 始终以扫描结果为准
+                    profile_count = await self._sync_contributor_profiles(session, repository_path)
                     logger.info(
-                        "%s [%d/%d] %s: %s (%d skills, took %.1fs)",
-                        LOG_PREFIX,
-                        index,
-                        total,
-                        outcome,
-                        label,
-                        getattr(result, "skill_num", 0),
-                        elapsed,
+                        "%s contributor profiles synced from catalog: %d entries",
+                        LOG_PREFIX, profile_count,
                     )
+                finally:
+                    # license 增量判定 checker 只在“扫描仓库”期间需要；一轮结束即释放
+                    # 本地 clone 物化出的临时目录，避免跨轮持有过期缓存/残留磁盘。
+                    # close 内部已容错，不影响已提交的扫描结果。
+                    await manager.close()
 
-                # 扫描结束后同步 catalog 各 platform 的贡献者信息（name/description/
-                # git_profile）：覆盖 commit 未变被跳过的仓库，以及已登记但尚未
-                # 扫描出 skill 的组织；skill_count 始终以扫描结果为准
-                profile_count = await self._sync_contributor_profiles(session, repository_path)
-                logger.info(
-                    "%s contributor profiles synced from catalog: %d entries",
-                    LOG_PREFIX, profile_count,
-                )
-            finally:
-                # license 增量判定 checker 只在“扫描仓库”期间需要；一轮结束即释放
-                # 本地 clone 物化出的临时目录，避免跨轮持有过期缓存/残留磁盘。
-                # close 内部已容错，不影响已提交的扫描结果。
-                await manager.close()
+            # skill 级统计：分类分布 / 安全检测结果 / 索引创建状态
+            try:
+                async with AsyncSessionLocal() as session:
+                    skill_stats = await collect_skill_stats(session)
+            except Exception:
+                logger.exception("%s failed to collect skill stats after discover", LOG_PREFIX)
 
-        # skill 级统计：分类分布 / 安全检测结果 / 索引创建状态
-        skill_stats: dict[str, Any] | None = None
-        try:
-            async with AsyncSessionLocal() as session:
-                skill_stats = await collect_skill_stats(session)
-        except Exception:
-            logger.exception("%s failed to collect skill stats after discover", LOG_PREFIX)
-
-        run_elapsed = time.monotonic() - run_started
-        avg_elapsed = run_elapsed / total if total else 0.0
-        slowest = sorted(repo_durations, key=lambda item: item[1], reverse=True)[:3]
-        slowest_text = (
-            ", ".join(f"{label}={duration:.1f}s" for label, duration in slowest) or "n/a"
-        )
-        logger.info(
-            "%s round finished: %d repos, %s, total %.1fs, "
-            "avg %.1fs/repo, slowest: %s",
-            LOG_PREFIX,
-            total,
-            counters,
-            run_elapsed,
-            avg_elapsed,
-            slowest_text,
-        )
-
-        # 结果文档构建与保存由 skillcrawler.main 提供（CLI discover 共用）
-        save_discover_result_file(
-            build_discover_result_document(
-                started_at=run_started_wall,
-                run_started=run_started,
-                total_repos=total,
-                config_keys=config_keys,
-                counters=counters,
-                repo_details=repo_details,
-                skill_stats=skill_stats,
-            ),
-            result_dir=self._result_dir,
-        )
+            run_elapsed = time.monotonic() - run_started
+            avg_elapsed = run_elapsed / total if total else 0.0
+            slowest = sorted(repo_durations, key=lambda item: item[1], reverse=True)[:3]
+            slowest_text = (
+                ", ".join(f"{label}={duration:.1f}s" for label, duration in slowest) or "n/a"
+            )
+            logger.info(
+                "%s round finished: %d repos, %s, total %.1fs, "
+                "avg %.1fs/repo, slowest: %s",
+                LOG_PREFIX,
+                total,
+                counters,
+                run_elapsed,
+                avg_elapsed,
+                slowest_text,
+            )
+            completed = True
+        finally:
+            # 结果文档构建与保存由 skillcrawler.main 提供（CLI discover 共用）。
+            # 无论正常结束还是被 end_time 取消，都落盘本轮结果；被取消时
+            # interrupted=true，counters/repos 为已扫到的部分。
+            save_discover_result_file(
+                build_discover_result_document(
+                    started_at=run_started_wall,
+                    run_started=run_started,
+                    total_repos=total,
+                    config_keys=config_keys,
+                    counters=counters,
+                    repo_details=repo_details,
+                    skill_stats=skill_stats,
+                    interrupted=not completed,
+                ),
+                result_dir=self._result_dir,
+            )
         return counters
 
     @staticmethod
