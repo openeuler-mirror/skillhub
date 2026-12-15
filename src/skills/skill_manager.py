@@ -186,6 +186,7 @@ class SkillManager:
         return await self.skill_repo_repository.create_skill_repository(
             repo_name=repo_name,
             source=source,
+            author=self._derive_catalog_author(normalized_request),
             branch=normalized_request.branch,
             url=normalized_request.url,
             local_path=None,
@@ -806,16 +807,19 @@ class SkillManager:
         repo: SkillRepoModel,
         normalized_request: SkillRepositoryRequest,
     ) -> SkillRepoModel:
-        """将 skill_repos / skills 的列表来源字段刷新为目录视图。
+        """将 skill_repos / skills 的目录视图字段刷新，并复位下架标志。
 
         此前通过直接采集方式（``discover --url``，platform 为空）收录的仓库，
         若后续在锚点目录中登记（如 ``platform='community'``），则下一次采集时
         必须迁移其 ``platform``/``source`` 字段，即使 git 提交未变化也是如此。
         否则技能列表会一直显示旧来源，直到仓库内容发生变化。
 
-        author 与 catalog 的差异不在此处原地迁移，统一交由同步隐藏阶段
-        （``hide_removed_catalog_repos``）处理：数据库有、catalog 无的
-        (platform, author, repo) 组合会被隐藏，之后重新扫描写入正确归属。
+        author 也在此处一并按目录口径（``_derive_catalog_author``）写入：它由
+        URL owner / sig_name 确定性推导，不依赖扫描结果。提前写入可避免扫描
+        失败或被 end_time 截断时 author 留空，进而被 ``hide_removed_catalog_repos``
+        的差集误判为「已下架」。凡是在本轮 catalog 中被扫描到的仓库即视为「在
+        目录中」，同步时把仓库及其名下 skills 的 ``is_soft_deleted`` 复位为 false，
+        使之前被误软删的仓库能自动恢复。
         """
         target_source: str | None = None
         try:
@@ -827,22 +831,30 @@ class SkillManager:
                 normalized_request.url,
             )
         target_platform = normalized_request.platform
+        target_author = self._derive_catalog_author(normalized_request)
 
         current_source = getattr(repo, 'source', None)
         current_platform = getattr(repo, 'platform', None)
+        current_author = getattr(repo, 'author', None)
+        was_soft_deleted = bool(getattr(repo, 'is_soft_deleted', False))
 
         source_changed = bool(target_source) and target_source != current_source
         platform_changed = bool(target_platform) and target_platform != current_platform
-        if not source_changed and not platform_changed:
+        author_changed = bool(target_author) and target_author != current_author
+        if not (source_changed or platform_changed or author_changed or was_soft_deleted):
             return repo
 
         _logger.info(
-            '[Discover] migrating list source for %s: source %r -> %r, platform %r -> %r',
+            '[Discover] syncing catalog identity for %s: source %r -> %r, '
+            'platform %r -> %r, author %r -> %r, unsoft_delete=%s',
             repo.repo_name,
             current_source,
             target_source if source_changed else current_source,
             current_platform,
             target_platform if platform_changed else current_platform,
+            current_author,
+            target_author if author_changed else current_author,
+            was_soft_deleted,
         )
 
         repo_values: dict[str, Any] = {}
@@ -853,12 +865,23 @@ class SkillManager:
         if platform_changed:
             repo_values['platform'] = target_platform
             skill_values['platform'] = target_platform
+        if author_changed:
+            repo_values['author'] = target_author
 
         await self.skill_repo_repository.update_skill_repository(
             repo.id,
             commit=False,
+            is_soft_deleted=False if was_soft_deleted else None,
             **repo_values,
         )
+        if was_soft_deleted:
+            # 仓库回到 catalog 后，恢复其名下 skills 的可见性（skill_versions
+            # 无 is_soft_deleted 列，无需处理）。
+            await self.skill_repository.session.execute(
+                update(Skill)
+                .where(Skill.skill_repo_id == repo.id)
+                .values(is_soft_deleted=False)
+            )
         if skill_values:
             await self.skill_repository.session.execute(
                 update(Skill)

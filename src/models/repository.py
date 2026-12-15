@@ -54,11 +54,13 @@ class SkillRepoRepository:
         skill_discover_status: str,
         repository_commit_id: str | None = None,
         platform: str | None = None,
+        author: str | None = None,
     ) -> SkillRepoModel:
         repository = SkillRepoModel(
             repo_name=repo_name,
             source=source,
             platform=platform,
+            author=author,
             branch=branch,
             url=url,
             local_path=local_path,
@@ -89,6 +91,7 @@ class SkillRepoRepository:
         watchers_count: int | None = None,
         popularity_updated_at: datetime | None = None,
         author: str | None = None,
+        is_soft_deleted: bool | None = None,
         commit: bool = True,
     ) -> SkillRepoModel:
         values: dict[str, Any] = {"updated_at": datetime.now(timezone.utc)}
@@ -118,6 +121,8 @@ class SkillRepoRepository:
             values["popularity_updated_at"] = popularity_updated_at
         if author is not None:
             values["author"] = author
+        if is_soft_deleted is not None:
+            values["is_soft_deleted"] = is_soft_deleted
 
         await self.session.execute(
             update(SkillRepoModel)

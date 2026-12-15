@@ -1463,6 +1463,7 @@ repositories:
                             repo_name="acme_agent-skills",
                             source="github",
                             platform=None,
+                            author="acme",
                         ),
                         False,
                     )
@@ -1487,6 +1488,7 @@ repositories:
             repo_name="acme_agent-skills",
             source="github",
             platform=None,
+            author="acme",
         )
         with (
             patch.object(SkillManager, "_sync_git_repository"),
