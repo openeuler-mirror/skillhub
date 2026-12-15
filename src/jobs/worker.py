@@ -26,10 +26,12 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import logging.handlers
 import signal
 import sys
+import time
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
@@ -44,7 +46,7 @@ from src.jobs.discover_scheduler import start_discover_scheduler
 from src.jobs.license_relicensing_scheduler import start_license_relicensing_scheduler
 from src.jobs.migration import run_migration
 from src.jobs.remediation_scheduler import start_remediation_scheduler
-from src.security.detector import start_skillspector_collector
+from src.security.detector import collector_logger, start_skillspector_collector
 
 settings = get_settings()
 logger = logging.getLogger(__name__)
@@ -121,6 +123,97 @@ class _ScheduledTaskChainTrigger:
             self.tick.set()  # 时间到置位下一轮
 
 
+class _CollectorJsonLinesFormatter(logging.Formatter):
+    """把 [Security][Collector] 日志格式化为 JSON-lines。
+
+    结构化事件（``_log_collector_event`` 输出的 ``{"event": ..., ...}``）会展开为
+    顶层字段；普通文本消息兜底放入 ``message``，保证每行都是合法 JSON。
+    """
+
+    def format(self, record: logging.LogRecord) -> str:
+        entry: dict[str, Any] = {
+            "time": self.formatTime(record, "%Y-%m-%d %H:%M:%S"),
+            "level": record.levelname,
+        }
+        msg = record.getMessage().strip()
+        # LoggerAdapter 会在消息前加 "[Security][Collector] "，剥掉后便于解析 JSON
+        if msg.startswith("[") and "] " in msg:
+            msg = msg.split("] ", 1)[1]
+        try:
+            payload = json.loads(msg)
+        except (ValueError, TypeError):
+            entry["message"] = msg
+        else:
+            if isinstance(payload, dict):
+                entry.update(payload)
+            else:
+                entry["message"] = msg
+        return json.dumps(entry, ensure_ascii=False, separators=(",", ":"), default=str)
+
+
+class _DailyJsonLinesFileHandler(logging.Handler):
+    """按天归档到 logs/yyyyMMDD/<filename> 的 JSON-lines handler。
+
+    collector 是持续流（每轮询一次），没有「轮」概念，这里与 discover 等一次性
+    结果文件保持同样的日期子目录习惯：每天第一个事件时创建当日目录，跨天自动
+    切换到新的子目录文件。
+    """
+
+    def __init__(self, root_dir: Path, filename: str, encoding: str = "utf-8") -> None:
+        super().__init__()
+        self._root_dir = root_dir
+        self._filename = filename
+        self._encoding = encoding
+        self._current_date: str | None = None
+        self._stream: Any = None
+
+    def _open_for_date(self, date_str: str) -> Any:
+        day_dir = self._root_dir / date_str
+        day_dir.mkdir(parents=True, exist_ok=True)
+        return open(day_dir / self._filename, "a", encoding=self._encoding)
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            line = self.format(record)
+            date_str = time.strftime("%Y%m%d", log_localtime(record.created))
+            if date_str != self._current_date:
+                if self._stream is not None:
+                    self._stream.close()
+                self._stream = self._open_for_date(date_str)
+                self._current_date = date_str
+            self._stream.write(line + "\n")
+            self._stream.flush()
+        except Exception:
+            self.handleError(record)
+
+    def close(self) -> None:
+        try:
+            if self._stream is not None:
+                self._stream.close()
+                self._stream = None
+        finally:
+            super().close()
+
+
+def _configure_collector_json_log(log_dir: Path, level: int) -> None:
+    """把 Security Collector 的结构化日志单独落到按天归档的 JSON-lines 文件。
+
+    collector（Jenkins 扫描结果回采集）日志量大且多为结构化事件，单独写
+    ``logs/yyyyMMDD/security-collector.jsonl``，不再与 worker.log/stdout 混合；
+    该 logger propagate=False，排查采集链路时直接看对应日期文件即可。
+    """
+    underlying = collector_logger.logger
+    underlying.setLevel(level)
+    underlying.propagate = False
+
+    if any(isinstance(h, _DailyJsonLinesFileHandler) for h in underlying.handlers):
+        return
+
+    handler: logging.Handler = _DailyJsonLinesFileHandler(log_dir, "security-collector.jsonl")
+    handler.setFormatter(_CollectorJsonLinesFormatter())
+    underlying.addHandler(handler)
+
+
 def configure_worker_logging() -> None:
     """与 api.main.configure_logging 同一套口径，但日志落在 worker.log。
 
@@ -139,12 +232,14 @@ def configure_worker_logging() -> None:
         root_handler.setFormatter(root_formatter)
         root_logger.addHandler(root_handler)
 
+    # 日志目录与轮转参数始终计算，供 worker.log 与 security-collector.jsonl 共用
+    log_dir = Path(settings.storage.local_path).expanduser().resolve() / "logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    max_bytes = max(0, int(settings.logging.max_bytes))
+    backup_count = max(0, int(settings.logging.backup_count))
+
     if not any(isinstance(h, logging.FileHandler) for h in root_logger.handlers):
-        log_dir = Path(settings.storage.local_path).expanduser().resolve() / "logs"
-        log_dir.mkdir(parents=True, exist_ok=True)
         log_file = log_dir / "worker.log"
-        max_bytes = max(0, int(settings.logging.max_bytes))
-        backup_count = max(0, int(settings.logging.backup_count))
         if max_bytes > 0:
             file_handler = logging.handlers.RotatingFileHandler(
                 log_file,
@@ -162,12 +257,19 @@ def configure_worker_logging() -> None:
     for handler in root_logger.handlers:
         handler.setLevel(level)
 
-    # 压制 SQLAlchemy 池连接/归还及引擎的 DEBUG 日志，与 api 口径一致。
-    for noisy_parent in ("sqlalchemy.pool", "sqlalchemy.engine", "sqlalchemy.orm"):
+    # 压制 SQLAlchemy 池连接/归还及引擎的 DEBUG 日志，与 api 口径一致；
+    # 同时压制 httpx/httpcore 的 INFO "HTTP Request" 请求日志（每发一次 HTTP 就一条）。
+    for noisy_parent in (
+        "httpx", "httpcore",
+        "sqlalchemy.pool", "sqlalchemy.engine", "sqlalchemy.orm",
+    ):
         logging.getLogger(noisy_parent).setLevel(logging.WARNING)
         for name, registered in logging.Logger.manager.loggerDict.items():
             if name.startswith(noisy_parent + ".") and isinstance(registered, logging.Logger):
                 registered.setLevel(logging.NOTSET)
+
+    # Security Collector 的结构化事件单独写按天归档的 JSON-lines，不混入 worker.log
+    _configure_collector_json_log(log_dir, level)
 
 
 async def _run_background_tasks():

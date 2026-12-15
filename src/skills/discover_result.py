@@ -442,6 +442,7 @@ def build_discover_result_document(
     counters: dict[str, int],
     repo_details: list[dict[str, Any]],
     skill_stats: dict[str, Any] | None,
+    interrupted: bool = False,
 ) -> dict[str, Any]:
     """构建一轮 discover 的结果文档（CLI 与自动调度共用，口径完全一致）。
 
@@ -449,6 +450,9 @@ def build_discover_result_document(
     的每个字段均内嵌 <key>_note 说明。耗时与最慢仓库统计由 repo_details 推导。
     补跑衍生字段缺口（remediation）已抽离为独立任务，结果单独落盘
     remediation-<ts>.json，不并入本结果文档。
+
+    ``interrupted`` 为 True 表示本轮未跑完（例如被 worker.end_time 取消），
+    counters / repos 是已扫到的部分，供排查用。
     """
     if skill_stats is not None:
         log_skill_stats(skill_stats)
@@ -464,6 +468,7 @@ def build_discover_result_document(
     return {
         "started_at": started_at.isoformat(timespec="seconds"),
         "finished_at": _now().isoformat(timespec="seconds"),
+        "interrupted": interrupted,
         "total_repos": total_repos,
         "config_keys": config_keys,
         "counters": _with_notes(counters, COUNTER_NOTES),

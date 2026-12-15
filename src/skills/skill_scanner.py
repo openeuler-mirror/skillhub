@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -133,6 +134,9 @@ class SkillScanner:
         skill_path_filter: set[str] | None = None,
         skill_authors: dict[str, str] | None = None,
         skill_platforms: dict[str, str] | None = None,
+        on_latest_skill_batch: Callable[[list[Skill], list[SkillVersion]], Awaitable[None]] | None = None,
+        on_tagged_skill_batch: Callable[[list[SkillVersion]], Awaitable[None]] | None = None,
+        skill_batch_size: int = 25,
     ) -> tuple[list[Skill], list[SkillVersion]]:
         self._security_cache_hits = 0
         self._security_audit_submitted = 0
@@ -183,6 +187,8 @@ class SkillScanner:
             security_cache=security_cache,
             skill_authors=skill_authors,
             skill_platforms=skill_platforms,
+            on_latest_skill_batch=on_latest_skill_batch,
+            skill_batch_size=skill_batch_size,
         )
 
         tagged_skills: list[SkillVersion] = []
@@ -204,6 +210,8 @@ class SkillScanner:
                 # HEAD 声明了 frontmatter version 的 skill 自管版本，
                 # 完全跳过 tag 扫描（不再以 tag 作为版本来源）。
                 skip_skill_ids={row.skill_id for row in metadata_version_rows},
+                on_tagged_skill_batch=on_tagged_skill_batch,
+                skill_batch_size=skill_batch_size,
             )
 
         return latest_skills, [*metadata_version_rows, *tagged_skills]
@@ -222,9 +230,15 @@ class SkillScanner:
         security_cache: dict[str, SecurityResolution] | None = None,
         skill_authors: dict[str, str] | None = None,
         skill_platforms: dict[str, str] | None = None,
+        on_latest_skill_batch: Callable[[list[Skill], list[SkillVersion]], Awaitable[None]] | None = None,
+        skill_batch_size: int = 25,
     ) -> tuple[list[Skill], list[SkillVersion]]:
         discovered: list[Skill] = []
         metadata_version_rows: list[SkillVersion] = []
+        # 增量落库：每扫满 skill_batch_size 个 skill 就让上层落库一次，
+        # 单库被 end_time 取消时已扫部分已持久化，下一轮可续扫。
+        pending_skills: list[Skill] = []
+        pending_version_rows: list[SkillVersion] = []
         # skill_id is derived from the SKILL.md directory name, so different
         # paths with the same directory name collide.  Keep the first one so
         # every returned record maps to a persisted row (records dropped here
@@ -297,6 +311,7 @@ class SkillScanner:
                 skill.version or '-', skill.skill_id,
             )
             discovered.append(skill)
+            pending_skills.append(skill)
             # SKILL.md frontmatter 声明了 version（顶层或 metadata 嵌套）→
             # skill 自管版本：以声明的版本号生成一条 skill_versions 行
             # （version_source=metadata），该 skill 后续完全跳过 tag 扫描。
@@ -331,6 +346,14 @@ class SkillScanner:
                     version_record.version or '-', version_record.skill_id,
                 )
                 metadata_version_rows.append(version_record)
+                pending_version_rows.append(version_record)
+            if (
+                on_latest_skill_batch is not None
+                and len(pending_skills) >= skill_batch_size
+            ):
+                await on_latest_skill_batch(pending_skills, pending_version_rows)
+                pending_skills = []
+                pending_version_rows = []
         return discovered, metadata_version_rows
 
     async def _scan_tagged_skills(
@@ -348,8 +371,12 @@ class SkillScanner:
         skip_skill_ids: set[str] | None = None,
         skill_authors: dict[str, str] | None = None,
         skill_platforms: dict[str, str] | None = None,
+        on_tagged_skill_batch: Callable[[list[SkillVersion]], Awaitable[None]] | None = None,
+        skill_batch_size: int = 25,
     ) -> list[SkillVersion]:
         discovered: list[SkillVersion] = []
+        # 增量落库：与 latest 扫描一致，每攒满一批 tag 版本就让上层落库一次。
+        pending_tagged: list[SkillVersion] = []
         seen_versions: set[tuple[str, str]] = set()
         seen_commits: set[tuple[str, str]] = set()
         # 内容去重：同一 skill 的多个 tag 指向相同目录内容（tree_hash 一致）时，
@@ -504,6 +531,13 @@ class SkillScanner:
                     skill.version or '-', skill.skill_id,
                 )
                 discovered.append(skill)
+                pending_tagged.append(skill)
+                if (
+                    on_tagged_skill_batch is not None
+                    and len(pending_tagged) >= skill_batch_size
+                ):
+                    await on_tagged_skill_batch(pending_tagged)
+                    pending_tagged = []
 
         return discovered
 

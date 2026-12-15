@@ -146,6 +146,11 @@ class DiscoverSchedulerConfig(BaseModel):
     """
     enabled: bool = True
     platforms: list[str] | None = None
+    # 单库增量落库的分块大小：扫描 latest skill / tag 版本时，每扫满 N 条就
+    # commit 一次。这样即使整库扫描被 worker.end_time 取消，已提交的部分也能
+    # 落在库里，下一轮靠 category/security 缓存续扫而不是从头重扫。
+    # 可通过环境变量 WORKER__DISCOVER__SKILL_BATCH_SIZE 覆盖。
+    skill_batch_size: int = 25
 
 
 class RemediationSchedulerConfig(BaseModel):
