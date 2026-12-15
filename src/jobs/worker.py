@@ -162,8 +162,12 @@ def configure_worker_logging() -> None:
     for handler in root_logger.handlers:
         handler.setLevel(level)
 
-    # 压制 SQLAlchemy 池连接/归还及引擎的 DEBUG 日志，与 api 口径一致。
-    for noisy_parent in ("sqlalchemy.pool", "sqlalchemy.engine", "sqlalchemy.orm"):
+    # 压制 SQLAlchemy 池连接/归还及引擎的 DEBUG 日志，与 api 口径一致；
+    # 同时压制 httpx/httpcore 的 INFO "HTTP Request" 请求日志（每发一次 HTTP 就一条）。
+    for noisy_parent in (
+        "httpx", "httpcore",
+        "sqlalchemy.pool", "sqlalchemy.engine", "sqlalchemy.orm",
+    ):
         logging.getLogger(noisy_parent).setLevel(logging.WARNING)
         for name, registered in logging.Logger.manager.loggerDict.items():
             if name.startswith(noisy_parent + ".") and isinstance(registered, logging.Logger):

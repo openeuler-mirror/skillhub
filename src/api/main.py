@@ -95,8 +95,12 @@ def configure_logging() -> None:
         for handler in registered_logger.handlers:
             handler.setLevel(level)
 
-    # 压制 SQLAlchemy 池连接/归还及引擎的 DEBUG 日志
-    for noisy_parent in ("sqlalchemy.pool", "sqlalchemy.engine", "sqlalchemy.orm"):
+    # 压制 SQLAlchemy 池连接/归还及引擎的 DEBUG 日志；
+    # 同时压制 httpx/httpcore 的 INFO "HTTP Request" 请求日志（每发一次 HTTP 就一条）。
+    for noisy_parent in (
+        "httpx", "httpcore",
+        "sqlalchemy.pool", "sqlalchemy.engine", "sqlalchemy.orm",
+    ):
         logging.getLogger(noisy_parent).setLevel(logging.WARNING)
         # 重置子 logger 为 NOTSET，使其继承父级的 WARNING，不打印DEBUG信息
         for name, logger in logging.Logger.manager.loggerDict.items():
