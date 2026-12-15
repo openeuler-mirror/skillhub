@@ -39,7 +39,7 @@ logger: logging.LoggerAdapter[None] = _SecurityLogAdapter(
     logging.getLogger(__name__), "[Security][Detector]"
 )
 collector_logger: logging.LoggerAdapter[None] = _SecurityLogAdapter(
-    logging.getLogger(__name__), "[Security][Collector]"
+    logging.getLogger(__name__ + ".collector"), "[Security][Collector]"
 )
 
 ALLOWED_GIT_HOSTS = frozenset({
