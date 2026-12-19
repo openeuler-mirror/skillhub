@@ -32,6 +32,18 @@ UNSUPPORTED_FILTER_MESSAGES = ( # 检测服务端不支持 partial clone filter 
     'filtering not recognized by server', # Git < 2.25 / 旧版 GitLab
     'server does not support filter', # Gitea / atomgit.com
 )
+# shallow + partial(blob:none) clone 在后续 `fetch --depth 1` 协商时，可能因
+# shallow 边界横跨 merge commit / promisor 占位对象而报 "could not parse commit"。
+# 这类对象损坏/协商失败用 `fetch --refetch`（跳过协商、重新拉取）即可自愈，
+# 无需整仓重克隆。命中以下关键词时触发 refetch 兜底。
+SHALLOW_FETCH_CORRUPTION_MESSAGES = (
+    'could not parse commit',
+    'could not parse object',
+    'bad object',
+    'inflate returned',
+    'pack checksum mismatch',
+    'did not receive expected object',
+)
 # 禁止 git 弹出交互式认证提示:
 # 后台服务运行时没有 TTY，如果 git 遇到需要认证的私有仓库（或 token 过期），没有这个环境变量会 挂住等待输入 ，
 # 有它则直接失败返回，不会卡死进程
@@ -145,6 +157,54 @@ class GitOperations:
                 repository_url, repository_url, 'catalog pull',
             )
 
+    def _fetch_with_corruption_recovery(
+        self,
+        fetch_command: list[str],
+        clone_url: str,
+        repo_url: str | None,
+        *,
+        action: str = 'fetch',
+        reject_unsupported_filter: bool = False,
+    ) -> None:
+        """执行 fetch；若 shallow/partial 对象损坏导致协商失败，用 --refetch 自愈。
+
+        ``--depth 1 --filter=blob:none/tree:0`` 的克隆在后续 fetch 协商时偶发
+        "could not parse commit <sha>"（shallow 边界横跨 merge/promisor 占位）。
+        普通重试无法恢复（对象状态不变），这里检测到损坏关键词后改用
+        ``fetch --refetch`` 跳过协商重新拉取，避免该仓库每轮永久失败。
+        命令已含 ``--refetch`` 时不再重复插入（避免冗余重试）。
+        """
+        try:
+            self._run_git_command_with_auth_retry(
+                fetch_command, clone_url, repo_url, action,
+                reject_unsupported_filter=reject_unsupported_filter,
+            )
+            return
+        except GitCommandError as exc:
+            stderr = exc.stderr or ''
+            if isinstance(stderr, bytes):
+                stderr = stderr.decode(errors='replace')
+            lowered = stderr.lower()
+            corrupt = any(m in lowered for m in SHALLOW_FETCH_CORRUPTION_MESSAGES)
+            if (
+                not corrupt
+                or not _git_supports_fetch_refetch()
+                or '--refetch' in fetch_command
+            ):
+                raise
+            refetch_command = list(fetch_command)
+            idx = refetch_command.index('fetch')
+            refetch_command.insert(idx + 1, '--refetch')
+            _logger.warning(
+                'Git %s hit shallow/partial object corruption for %s; '
+                'retrying with --refetch',
+                action, repo_url or clone_url,
+            )
+            self._run_git_command_with_auth_retry(
+                refetch_command, clone_url, repo_url, action,
+                reject_unsupported_filter=reject_unsupported_filter,
+            )
+
     def update_existing_repository(
         self,
         clone_dir: Path,
@@ -166,8 +226,8 @@ class GitOperations:
             if is_shallow:
                 fetch_command.extend(['--depth', '1'])
             fetch_command.extend(['origin', target_branch])
-            self._run_git_command_with_auth_retry(
-                fetch_command, clone_url, repo_url, 'fetch',
+            self._fetch_with_corruption_recovery(
+                fetch_command, clone_url, repo_url,
             )
             self._run_git_command_with_retries(
                 ['git', '-C', str(clone_dir), 'update-ref', f'refs/heads/{target_branch}', 'FETCH_HEAD']
@@ -178,8 +238,8 @@ class GitOperations:
         if is_shallow:
             fetch_command.extend(['--depth', '1'])
         fetch_command.append('origin')
-        self._run_git_command_with_auth_retry(
-            fetch_command, clone_url, repo_url, 'fetch',
+        self._fetch_with_corruption_recovery(
+            fetch_command, clone_url, repo_url,
         )
 
     def collect_repository_git_metadata(
@@ -625,8 +685,9 @@ class GitOperations:
             f'+refs/tags/{probe_tag}:{TAG_CANDIDATE_REF_PREFIX}/{probe_tag}',
         ]
         try:
-            self._run_git_command_with_auth_retry(
-                metadata_probe_command, clone_url, repo_url, 'probe tag metadata filter',
+            self._fetch_with_corruption_recovery(
+                metadata_probe_command, clone_url, repo_url,
+                action='probe tag metadata filter',
                 reject_unsupported_filter=True,
             )
             if len(candidate_tags) > 1:
@@ -638,8 +699,9 @@ class GitOperations:
                     '--force', '--no-tags', '--depth=1', '--filter=tree:0', 'origin',
                     f'+refs/tags/*:{TAG_CANDIDATE_REF_PREFIX}/*',
                 ]
-                self._run_git_command_with_auth_retry(
-                    metadata_fetch_command, clone_url, repo_url, 'fetch tag metadata',
+                self._fetch_with_corruption_recovery(
+                    metadata_fetch_command, clone_url, repo_url,
+                    action='fetch tag metadata',
                     reject_unsupported_filter=True,
                 )
         except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
